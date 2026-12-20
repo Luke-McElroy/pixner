@@ -1,0 +1,697 @@
+# pixel-vps runbook
+
+The complete human procedure for turning a stock Pixel 6 (Android 15+) into a
+private Docker server, with the reasoning behind each step and the exact error
+signatures when something goes wrong. Everything here was verified on a real,
+unrooted Pixel 6 running Android 17 build `CP3A.261005.002.A2` on 2026-12-20.
+
+If you are an AI agent, [`../AGENTS.md`](../AGENTS.md) is your checklist; this
+document is the detail behind it.
+
+---
+
+## 1. What is actually happening
+
+```
+HOST (macOS / Linux)                    PHONE (stock Android, no root)
+┌───────────────────────┐               ┌──────────────────────────────────────────────┐
+│ ssh -p 8022 -i KEY    │               │ OWNER profile (user 0)                        │
+│   droid@127.0.0.1     │               │   • USB debugging / adb authorized here only  │
+│          │            │               │   • Developer options, charge limit keys      │
+│   adb forward         │  USB cable    │                                               │
+│   tcp:8022 → tcp:8022 │◄─────────────►│ GUEST profile (full.GUEST, ephemeral=false)   │
+│          │            │               │   • Terminal app (com.android.virtualization  │
+│   adb shell / input   │               │       .terminal) — enabled for this user     │
+└───────────────────────┘               │   • Terminal "Port control": 8022 ON          │
+                                        │        │ forwards phone loopback:8022          │
+                                        │        ▼                                      │
+                                        │   Debian VM (protected VM, AVF)               │
+                                        │     systemd PID 1, user droid (uid 1000)      │
+                                        │     sshd :8022   tmux   dockerd               │
+                                        │     Debian 13 trixie aarch64                  │
+                                        │     kernel 6.12.93-android16                  │
+                                        └──────────────────────────────────────────────┘
+```
+
+Key consequences of that picture:
+
+- **USB is the network path.** The VM is NAT-tethered behind Android: it gets a
+  private `10.x` address that changes on every boot and cannot be reached from
+  the LAN. The Terminal app's *Port control* publishes port 8022 on the
+  *phone's* loopback; `adb forward tcp:8022 tcp:8022` then tunnels the host's
+  loopback to the phone's loopback over USB.
+- **The owner profile drives, the Guest profile serves.** Stock Android keeps
+  Developer Options / USB debugging on the owner (user 0), and the Terminal
+  app ships *disabled* for guest users. We enable it for a persistent Guest
+  profile, which is where the VM and Docker live.
+- **Everything is stock.** No bootloader unlock, no root, no custom image. The
+  kernel restrictions Android exposes are worked around, not removed.
+
+---
+
+## 2. Requirements
+
+| Piece | Requirement |
+|---|---|
+| Phone | Pixel 6-class device, stock Android 15+ with the built-in Linux Terminal (`com.android.virtualization.terminal`). Verified on Pixel 6, Android 17, build `CP3A.261005.002.A2`. |
+| Host | macOS or Linux with `adb` (Android platform-tools) and OpenSSH client. |
+| Cable | Data-capable USB cable. |
+| Network | Internet on the phone for the Debian VM image, `apt`, and Docker image pulls. |
+| Tools | `ssh-keygen`, `ssh`, `scp` on the host; the repo scripts use `bash`, `python3` (stdlib only), `adb`. |
+
+Install adb if needed:
+
+```bash
+# macOS
+brew install --cask android-platform-tools
+# Debian/Ubuntu
+sudo apt-get install -y android-tools-adb
+# or unpack platform-tools somewhere and export ADB=/path/to/adb
+```
+
+---
+
+## 3. Phase 0 — Host preflight
+
+1. Locate adb (order: `$ADB`, `PATH`, `~/Library/Android/sdk/platform-tools/adb`,
+   `~/Downloads/platform-tools/adb`, plus a couple of other common spots):
+
+   ```bash
+   bash scripts/find-adb.sh
+   ```
+
+2. In the **owner profile**, enable USB debugging: Settings → About phone →
+   tap *Build number* 7× → Settings → System → Developer options → USB
+   debugging. Plug in USB, set the mode to *File transfer* if asked, and accept
+   the *Allow USB debugging?* RSA prompt on the phone.
+
+3. Run the read-only preflight:
+
+   ```bash
+   bash scripts/host-check.sh
+   ```
+
+   It reports PASS/FAIL for: adb found; exactly one device attached in state
+   `device`; `pm list users` answers; current foreground user reads as `0`;
+   `dumpsys battery` answers (printing AC powered / status / level / Charging
+   state / Charging policy). It writes nothing to the phone.
+
+   Why "exactly one device": every host script calls adb without `-s`, so a
+   second attached transport (another phone, an emulator) makes the target
+   ambiguous. Unplug extras.
+
+**Signatures**
+
+| What you see | Meaning | Fix |
+|---|---|---|
+| `FAIL adb not found` | no platform-tools | install as in section 2, or `export ADB=/path/to/adb` |
+| `FAIL no device attached` | cable/debugging issue | data-capable cable; USB mode *File transfer*; USB debugging ON in owner profile; unlock the phone |
+| `FAIL device state is 'unauthorized'` | RSA dialog not accepted | unlock phone, tap **Allow**, tick "Always allow". If the dialog never appears: `adb kill-server; adb start-server`, replug |
+| `FAIL multiple devices attached` | extras attached | disconnect extras |
+| `FAIL device state is 'offline'` | adb server glitch | `adb kill-server; adb start-server`; try another cable/port |
+| current user not `0` | phone is in another profile | switch to the owner profile |
+
+Exit criteria: `0 failed`, current user `0`.
+
+---
+
+## 4. Phase 1 — Create the Guest profile and enable Terminal
+
+```bash
+bash scripts/setup-guest.sh
+```
+
+What it does, and why each piece is needed:
+
+1. **Look for an existing GUEST-type user** using `cmd user list -v` (plus
+   `dumpsys user` and `pm list users` as fallbacks). Records look like
+   `UserInfo{<id>:<name>:<flags> ...}`; a record counts as a guest if the
+   literal `GUEST` token appears in its flags/type (the verified device reports
+   the guest's type as `full.GUEST`) or its name is `Guest`.
+2. **If none exists:** `pm create-user --guest Guest`, whose output is
+   `Success: created user id <n>`. That `<n>` is `<guest_id>` (the verified run
+   got `11`; never hardcode it — parse it every time).
+3. **Enable the Terminal for that user:**
+   `pm enable --user <guest_id> com.android.virtualization.terminal`.
+   Stock Android ships the Terminal disabled for guests; this flips it on for
+   that one user.
+4. **Verify two ways** before declaring success:
+   - `dumpsys package com.android.virtualization.terminal` must contain a
+     `User <guest_id>:` section with `installed=true` and `enabled=1`.
+   - `pm list packages --user <guest_id> -e` (enabled packages only) must
+     list `package:com.android.virtualization.terminal`.
+5. **Print `GUEST_ID=<n>` as the very last line.**
+
+The script is idempotent: a second run finds and reuses the guest. It never
+removes users, and it must never be changed to.
+
+Notes:
+
+- The launcher icon only resolves once the Guest profile is actually running.
+  A missing icon while you are still in the owner profile is expected.
+- If user creation fails (output is not `Success: created user id <n>`), do not
+  remove anything. Inspect `pm list users` / `dumpsys user` for an existing
+  profile or a profile limit and decide with the owner.
+
+**Guardrail — never "Remove guest".** The guest is persistent while the
+system's "All guests ephemeral" setting is false (verified), which is what
+makes the server survive reboots. Tapping "Remove guest" (or `pm remove-user`)
+deletes the profile and with it the VM disk, the SSH key and all Docker
+images. Switch profiles only with the Quick Settings user tile.
+
+Exit criteria: `installed=true enabled=1 for user <guest_id>`, the package is
+listed by `pm list packages --user <guest_id> -e`, and the last line is
+`GUEST_ID=<guest_id>`.
+
+---
+
+## 5. Phase 2 — Switch to Guest, first launch of Terminal
+
+On the phone (owner):
+
+1. Quick Settings → user switcher tile → **Guest**.
+2. Open **Terminal** from the launcher.
+3. First launch: accept the permission prompts and wait for the Debian VM image
+   to download and boot. This needs internet; the first download is the slow
+   part.
+
+Nothing here is scriptable reliably: ADB lives in the owner profile, and the
+first-launch prompts are UI. The agent can poll
+`adb shell am get-current-user` to see the switch to `<guest_id>` and can take
+a screenshot (`adb exec-out screencap -p > shot.png`) to confirm the shell
+prompt (`droid@...:~$`). Do not try `am start` to launch Terminal; the owner
+tapping the icon is the supported path.
+
+What the VM looks like when it is up (verified):
+
+- Debian 13 (trixie) aarch64, kernel `6.12.93-android16`
+- systemd as PID 1
+- user `droid`, uid 1000, passwordless sudo
+- default RAM about 959 MB
+
+Exit criteria: screenshot shows the Debian shell prompt in Terminal.
+
+---
+
+## 6. Phase 3 — Terminal app settings
+
+Open the Terminal app's **settings (gear)** inside the Guest profile:
+
+| Setting | Value | Why |
+|---|---|---|
+| **Memory size** | ~4 GB | The VM defaults to ~959 MB, which is not enough for Docker images and containers. The change applies on the **next VM start**, not immediately. |
+| **Keep awake** | ON | Otherwise Android freezes/kills the VM when the screen turns off. |
+| **Port control** | enable port **8022** | The forwarder rejects ports below 1024, so sshd must listen on 8022 and Port control must publish 8022 on the phone's loopback. |
+
+Restart the VM to apply the memory change: close and reopen Terminal, or
+force-stop and relaunch it (swiping Terminal away from recents works).
+
+### Typing into the Terminal app before SSH works
+
+Before SSH is up, the only way to run commands in the VM is to type into the
+Terminal UI with `adb shell input`. `scripts/send-line.py` wraps the proven
+sequence for one line:
+
+```bash
+python3 scripts/send-line.py --adb "$(bash scripts/find-adb.sh)" 'free -m'
+```
+
+It sends `adb shell "input text '<cmd>'"` and then ENTER (`keyevent 66`).
+
+**Why the keyboard matters.** `input text` only reaches the Terminal when the
+app is focused and the soft keyboard is up. `--focus` taps `(540, 1200)` on the
+phone's screen — which raises the keyboard *if it is down* — waits, types a
+sacrificial `xxx` and presses DEL three times to clear any stray input.
+
+**The paste-icon trap.** If the keyboard is already up, `(540, 1200)` lands on
+the Terminal's paste/extra-keys button instead, which pastes the previous
+command into your line and silently corrupts it. So:
+
+- Check first: `adb shell dumpsys input_method | grep -m1 mInputShown`
+  (`true` = keyboard up).
+- Keyboard down → use `--focus`. Keyboard up → **do not tap**, send without
+  `--focus`.
+- **Screenshot after every send** (`adb exec-out screencap -p > shot.png`) and
+  read it. Save screenshots outside the repo; they can contain typed keys and
+  scrollback.
+
+**Other typing rules.**
+
+- The command is single-quoted on the device shell, so `send-line.py` rejects
+  single quotes in the payload — rewrite with double quotes. A literal `%s`
+  becomes a space (`input text` quirk).
+- `systemctl status` opens `less`, which swallows later keystrokes. Always use
+  `--no-pager`; if stuck, send `q`.
+- Long lines are slow. The ~100-char public key is near the practical limit.
+- `adb push` to `/sdcard/Download` does **not** appear in the VM's
+  `/mnt/shared/Download` (verified: the guest-scoped virtiofs view stays
+  empty). Keys and scripts must be typed or fetched from inside the VM.
+
+Verify memory by typing `free -m` and screenshotting: the `Mem:` total should
+be ~3800 MB (3875 observed) after the restart. Keep awake and Port control
+have no adb-readable state; the owner confirms them now, and Port control is
+proven for real when SSH connects in the next phase.
+
+Exit criteria: `free -m` shows ~3800+ MB after a VM restart; owner confirms
+Keep awake ON and Port 8022 ON.
+
+---
+
+## 7. Phase 4 — SSH key pair on the host, public key into the VM
+
+On the host:
+
+```bash
+KEY="${HOME}/.ssh/id_ed25519_pixel"
+[[ -f "$KEY" ]] || ssh-keygen -t ed25519 -f "$KEY" -C "pixel-vps" -N ""
+PUBKEY="$(cat "$KEY.pub")"
+printf '%s\n' "$PUBKEY" | wc -c      # remember this number (~100 bytes)
+```
+
+The private key never leaves the host; `.gitignore` blocks `id_*`, `*.pem`,
+`*.key`, `.ssh/` and friends if you work inside the repo.
+
+In the Terminal (Guest profile, one line at a time, screenshot after each):
+
+```
+mkdir -p ~/.ssh && chmod 700 ~/.ssh
+echo '<PUBKEY>' > ~/.ssh/authorized_keys
+chmod 600 ~/.ssh/authorized_keys && wc -c ~/.ssh/authorized_keys
+```
+
+`<PUBKEY>` is the literal single line from `$KEY.pub`
+(`ssh-ed25519 AAAA... pixel-vps`). It contains no single quotes, so
+`send-line.py` accepts it. If the screenshot after the `echo` shows a mangled
+line, clear it (DEL = `keyevent 67`) and resend; a long line occasionally
+loses characters over `input text`.
+
+`wc -c` must match the host-side byte count (~101 bytes for a typical ed25519
+key with comment). An empty or truncated `authorized_keys` still lets sshd
+start, but every login fails with `Permission denied (publickey,password)` —
+that is the signature to remember.
+
+Exit criteria: `wc -c` matches the host length, `ls -l ~/.ssh/authorized_keys`
+shows `droid` and `-rw-------`.
+
+---
+
+## 8. Phase 5 — tmux, openssh-server, sshd on 8022, first SSH login
+
+Type these into the Terminal in order (screenshot after each; wait for the
+prompt after the slow ones):
+
+```
+sudo apt-get update
+sudo apt-get install -y tmux openssh-server
+sudo mkdir -p /run/sshd
+echo Port 8022 | sudo tee /etc/ssh/sshd_config.d/8022.conf
+sudo sshd -t
+sudo systemctl restart ssh.service
+sudo ss -tln
+```
+
+These are the same steps as `scripts/vm-bootstrap.sh` (which also installs a
+public key file passed as `$1`, for when you can fetch the repo inside the VM):
+
+```bash
+# on the host, if you can curl the repo's raw files from inside the VM:
+#   curl -fsSL <raw-repo-url>/scripts/vm-bootstrap.sh -o ~/vm-bootstrap.sh
+#   curl -fsSL <raw-repo-url>/<your key>.pub is not needed: scp it after SSH is up
+# in the VM:
+#   bash ~/vm-bootstrap.sh ~/id_ed25519_pixel.pub
+```
+
+### Why each step
+
+- **`mkdir -p /run/sshd`** — `/run` is a tmpfs; sshd refuses to start without
+  its privilege-separation directory:
+  `Missing privilege separation directory: /run/sshd`. The packaged
+  `ssh.service` unit creates it on start; the manual fallback below needs it
+  pre-created.
+- **`Port 8022`, not 22** — the Terminal app's *Port control* forwarder
+  rejects ports below 1024, so port 22 can never be published on the phone's
+  loopback. 8022 is the port enabled in Port control, and the host forwards it
+  as `tcp:8022 → tcp:8022`. The drop-in
+  `/etc/ssh/sshd_config.d/8022.conf` is read because Debian's `sshd_config`
+  includes `sshd_config.d/*.conf` at the top; the stock config is untouched.
+  (sshd ends up listening on 22 and 8022; 22 is unreachable through the
+  forwarder and harmless.)
+- **`ssh.service`, not `ssh.socket`** — on this image `ssh.service` is enabled
+  and runs standalone. A `ListenStream` drop-in on `ssh.socket` has no effect
+  while the service is active, so configuring the port via the socket unit
+  does not work here. Do not "fix" port 22 by overriding the socket unit.
+- **Restart vs bootstrap** — if `systemctl restart ssh.service` succeeds, sshd
+  is running as the enabled service (it is already enabled, so it comes back
+  after every VM boot). If it fails, fall back to
+  `sudo /usr/sbin/sshd -p 8022`, which works until the next VM boot — by then
+  the enabled service (which reads the drop-in) takes over.
+- **`sudo sshd -t`** — validates the config; it should print nothing.
+
+### Verify inside the VM
+
+`sudo ss -tln` should show `0.0.0.0:8022` and `[::]:8022`.
+
+### Verify from the host
+
+```bash
+ADB_BIN="$(bash scripts/find-adb.sh)"
+"$ADB_BIN" forward --remove tcp:8022 >/dev/null 2>&1 || true   # drop a stale forward
+"$ADB_BIN" forward tcp:8022 tcp:8022
+"$ADB_BIN" forward --list
+
+ssh -p 8022 -i ~/.ssh/id_ed25519_pixel -o IdentitiesOnly=yes \
+  droid@127.0.0.1 'id; tmux -V; uname -a'
+```
+
+Expect `uid=1000(droid) gid=1000(droid) ...`, `tmux 3.5a`, and the kernel line
+(`6.12.93-android16` on the verified build).
+
+**SSH error signatures**
+
+| Signature | Cause | Fix |
+|---|---|---|
+| `Connection closed by 127.0.0.1` | forwarder or sshd is not up | Terminal Port control 8022 OFF, VM not running, or sshd not listening. Check `ss -tln` in the VM, confirm Port control, redo `adb forward` |
+| `Connection refused` | nothing listening on the host-side forward | VM/Terminal not running or no forward. Start Terminal, recreate forward |
+| `Permission denied (publickey,password)` | `authorized_keys` empty/truncated, wrong owner/mode, or the wrong host key was offered | `wc -c ~/.ssh/authorized_keys` (~101), `ls -l` (droid, 600); use `-i ~/.ssh/id_ed25519_pixel -o IdentitiesOnly=yes` |
+| `adb forward` → `cannot bind listener: Address already in use` | stale forward on tcp:8022 | `adb forward --remove tcp:8022`, then re-add |
+| `Host key verification failed` | old fingerprint for 127.0.0.1:[8022] from a previous VM | remove the `[127.0.0.1]:8022` line from `~/.ssh/known_hosts` (the VM was recreated) and reconnect |
+
+From here on, use SSH for everything. Copy the VM-side scripts over:
+
+```bash
+scp -P 8022 -i ~/.ssh/id_ed25519_pixel \
+  scripts/vm-bootstrap.sh scripts/vm-diagnose-docker.sh scripts/vm-install-docker.sh \
+  droid@127.0.0.1:~/
+```
+
+(If `scp` fails, stream instead:
+`ssh -p 8022 -i ~/.ssh/id_ed25519_pixel droid@127.0.0.1 'cat > ~/x.sh' < scripts/x.sh`.)
+
+Exit criteria: SSH returns `uid=1000(droid)` and `tmux 3.5a`.
+
+---
+
+## 9. Phase 6 — Docker
+
+### 9.1 Diagnose the kernel first
+
+```bash
+ssh -p 8022 -i ~/.ssh/id_ed25519_pixel droid@127.0.0.1 'bash ~/vm-diagnose-docker.sh'
+```
+
+Early reports from Android 17 pre-release builds predicted the guest kernel
+would be missing options Docker needs. The shipping build verified here has
+**all** of them built in (`=y`):
+
+| Group | Options |
+|---|---|
+| Namespaces | `NAMESPACES`, `PID_NS`, `IPC_NS`, `UTS_NS`, `NET_NS`, `USER_NS` |
+| cgroups | `CGROUPS`, `CGROUP_DEVICE`, `CGROUP_PIDS`, `CGROUP_FREEZER`, `MEMCG` |
+| IPC | `SYSVIPC`, `POSIX_MQUEUE` |
+| Filesystems | `OVERLAY_FS`, `FUSE_FS` |
+| Networking | `VETH`, `BRIDGE`, `BRIDGE_NETFILTER`, `NF_TABLES`, `IP_NF_FILTER`, `IP_NF_NAT` |
+| Security | `SECCOMP` |
+
+The script additionally runs runtime probes:
+
+- `unshare --pid`, `--mount`, `--net`, `--uts` (each with `--fork true`)
+- a veth pair create + delete (`diagveth0` ↔ `diagveth1`, needs root via sudo)
+- prints `/proc/cgroups` and `findmnt -t cgroup2`
+
+and ends with either `DOCKER_KERNEL_OK` (exit 0) or
+`DOCKER_KERNEL_MISSING: <items>` (exit 1).
+
+**Always run this on a new Android build before installing Docker.** If it
+reports missing items, Docker CE will not run; the only known remedy is a
+custom guest kernel, which is not verified on a Pixel 6. Stop and report; do
+not try workarounds.
+
+### 9.2 Install Docker CE
+
+```bash
+ssh -p 8022 -i ~/.ssh/id_ed25519_pixel droid@127.0.0.1 'bash ~/vm-install-docker.sh'
+```
+
+What it does, in order:
+
+1. `apt-get install -y iptables`, then
+   `update-alternatives --set iptables /usr/sbin/iptables-legacy` and the same
+   for `ip6tables`.
+
+   **Why legacy:** the guest kernel's nftables support is broken for Docker's
+   firewall rules — rules appear to load but NAT/filtering do not work, and
+   Docker's default nft backend logs errors. The iptables-legacy backend uses
+   the classic setsockopt interface, which works on this kernel. `dockerd`
+   may **still** print nftables-related error lines while probing the nft
+   backend at startup; those lines are harmless as long as `iptables --version`
+   says legacy and `hello-world` works.
+2. Installs `ca-certificates curl gnupg`, creates `/etc/apt/keyrings`, and
+   stores Docker's key as the armored file `/etc/apt/keyrings/docker.asc`
+   (referenced with `signed-by=`; no `apt-key`, no `trusted.gpg.d`).
+3. Derives the architecture and Debian codename from the VM itself
+   (`dpkg --print-architecture` → `arm64`, `/etc/os-release` `VERSION_CODENAME`
+   → `trixie`) and writes
+   `deb [arch=arm64 signed-by=/etc/apt/keyrings/docker.asc] https://download.docker.com/linux/debian trixie stable`
+   to `/etc/apt/sources.list.d/docker.list`. Nothing is hardcoded, so a newer
+   Terminal image with a newer codename still works.
+4. `apt-get update` and installs
+   `docker-ce docker-ce-cli containerd.io docker-buildx-plugin docker-compose-plugin`.
+5. `usermod -aG docker droid` so the `docker` CLI works without sudo. New SSH
+   sessions pick this up; the already-open Terminal shell and any SSH session
+   started before the change keep the old groups (use `newgrp docker` or open
+   a new session).
+6. `systemctl enable --now docker` — starts now and autostarts when the VM
+   boots.
+7. Prints `docker --version`, `dockerd --version`, `docker compose version`
+   and the service state.
+
+Verified versions: Docker CE 29.10.2, `docker run --rm hello-world` pulls the
+arm64 image and prints `Hello from Docker!`.
+
+### 9.3 Smoke test
+
+```bash
+ssh -p 8022 -i ~/.ssh/id_ed25519_pixel droid@127.0.0.1 \
+  'docker --version; docker run --rm hello-world | head -2; docker info --format "{{.ServerVersion}}"'
+```
+
+Pull progress goes to stderr; stdout's first two lines are `Hello from Docker!`
+and `This message shows that your installation appears to be working
+correctly.`
+
+**Signatures**
+
+| Signature | Cause | Fix |
+|---|---|---|
+| `DOCKER_KERNEL_MISSING` | kernel lacks prerequisites (not the verified Pixel 6 build) | stop; custom kernel needed (unverified) |
+| `dockerd` logs `Failed to ... nftables` errors | nft backend probing | harmless with legacy active; confirm `sudo iptables --version` shows legacy |
+| `permission denied while trying to connect to the Docker daemon socket` | shell predates `usermod -aG docker droid` | open a new SSH session or `newgrp docker` |
+| `Cannot connect to the Docker daemon` | `docker.service` not running | `sudo systemctl enable --now docker`; `systemctl status --no-pager docker`; `journalctl -u docker -n 50 --no-pager` |
+| `hello-world` cannot pull | VM has no internet | check `curl -sI https://registry-1.docker.io` in the VM; the VM inherits the phone's connectivity via NAT |
+
+Exit criteria: `DOCKER_KERNEL_OK`; `docker --version` shows 29.x;
+`hello-world` prints `Hello from Docker!`.
+
+---
+
+## 10. Phase 7 — Native 80% charge limit
+
+```bash
+bash scripts/set-charge-limit.sh          # writes to user 0 (the owner)
+```
+
+The limit is two `Settings.Secure` keys, writable over adb on a stock phone:
+
+```
+settings put --user 0 secure adaptive_charging_enabled 0     # FIRST
+settings put --user 0 secure charge_optimization_mode 1      # SECOND (1 = Limit to 80%)
+```
+
+**Why the order matters.** Adaptive Charging and the 80% limit are two
+controllers for the same charge profile. While Adaptive Charging is enabled,
+its logic wins and `charge_optimization_mode` does not take effect the way you
+expect. Disabling Adaptive Charging first and only then selecting the limit is
+what makes it hold. (The script always writes them in this order and then
+reads both back.)
+
+What to expect (verified): on AC power the phone settles at 80% and stops
+charging:
+
+```
+  AC powered: true
+  level: 80
+  status: 4               # NOT_CHARGING
+  Charging state: 4
+  Charging policy: 2
+```
+
+Roughly every 10th cycle the phone performs a full 100% calibration charge by
+design; a 100% reading now and then is not a failure. If the battery is below
+80 when you enable the limit, it will simply charge to 80 first.
+
+Limitations: there is **no `cmd battery`** command for this, and arbitrary
+percentages (70%, etc.) would require root, which is unavailable on a stock
+phone. 80% is the only native choice.
+
+The setting is per-user; the script defaults to user 0 (the owner), which is
+the only profile that matters for charging. `--user <n>` exists for
+completeness and warns when you target anything other than 0.
+
+**Signatures**
+
+| Signature | Cause | Fix |
+|---|---|---|
+| `adaptive_charging_enabled=0` doesn't read back | write went to another user | re-run the script (user 0); check `adb shell settings get --user 0 secure adaptive_charging_enabled` |
+| limit not holding | keys written in reverse order | re-run `scripts/set-charge-limit.sh` |
+| still charging to 100% | calibration cycle (~every 10th) or battery below 80 charging up | wait; re-check with the script |
+
+Exit criteria: both keys read back `0` and `1`; battery summary settles at
+policy 2 / level 80 / status 4 / Charging state 4.
+
+---
+
+## 11. Phase 8 — Persistence and what survives what
+
+What was verified about persistence:
+
+| Thing | Survives phone reboot / power-off? | Notes |
+|---|---|---|
+| Guest profile | Yes | type `full.GUEST`; `All guests ephemeral: false`; persists until someone taps "Remove guest" |
+| VM disk (code, apt packages, Docker images, stopped containers, `~/.ssh`, `/etc/ssh/sshd_config.d/8022.conf`) | Yes | it is the guest's storage, FBE-encrypted at rest |
+| `ssh.service` | Yes — autostarts when the VM boots | enabled, reads `Port 8022` drop-in; verified via force-stop/relaunch Terminal |
+| `docker.service` | Yes — autostarts when the VM boots | enabled |
+| running containers | Only with `--restart unless-stopped` | otherwise they stay stopped/exited |
+| tmux sessions | **No** | a VM stop kills tmux; resume with `tmux new -As dev`; a tmux server inside a container or `--restart`-managed process is a different story |
+| charge limit | Yes | it is a Settings.Secure value stored by Android |
+
+### The force-stop/relaunch test
+
+This is the proxy for a real reboot:
+
+```bash
+adb shell am force-stop --user <guest_id> com.android.virtualization.terminal
+```
+
+Then (owner) reopen Terminal from the Guest launcher and wait for the prompt.
+sshd and Docker should be back without any manual step. Then run the verifier:
+
+```bash
+bash scripts/verify.sh
+```
+
+It checks: adb + single device; Guest profile present; Terminal `installed=true
+enabled=1` for the guest and listed by `pm list packages --user <guest_id> -e`;
+`adaptive_charging_enabled=0` and `charge_optimization_mode=1` on user 0;
+prints the battery summary; (re)creates `adb forward tcp:8022 tcp:8022`; and
+runs over SSH:
+
+```
+id; tmux -V; docker --version; docker run --rm hello-world | head -2
+```
+
+Environment overrides: `SSH_KEY` (default `~/.ssh/id_ed25519_pixel`),
+`SSH_PORT` (default `8022`), `GUEST_ID` (default: auto-detect). It exits
+non-zero on any FAIL and prints a final `verify: ALL CHECKS PASSED` or
+`verify: NOT ALL CHECKS PASSED`.
+
+### Full phone power-off resume
+
+A real cold boot (verified sequence):
+
+1. Plug in power and press power to boot.
+2. Unlock the **owner** profile first — file-based encryption needs the owner's
+   credentials after a cold boot before the Guest can run.
+3. Switch to **Guest** (Quick Settings tile).
+4. Open **Terminal**; the VM boots, and sshd + Docker autostart.
+5. On the host, redo the forward if needed (`verify.sh` does it) and SSH in.
+
+---
+
+## 12. Networking and remote access
+
+- The VM is NAT-tethered behind Android. Its address is private (`10.x`) and
+  changes on every boot, so the LAN cannot reach it and there is no stable VM
+  IP to rely on.
+- The stable access path is: Terminal *Port control* publishes 8022 on the
+  phone's loopback → `adb forward tcp:8022 tcp:8022` tunnels it over USB →
+  `ssh -p 8022 droid@127.0.0.1`.
+- If you want LAN or remote access, install **Tailscale** (or another overlay
+  network) inside the VM. That was not part of the verified baseline. Before
+  you do it, read the hardening notes in [`../SECURITY.md`](../SECURITY.md):
+  the trust boundary moves from "the USB cable" to "your whole tailnet".
+
+---
+
+## 13. Scripts reference
+
+| Script | Runs on | Purpose |
+|---|---|---|
+| `scripts/find-adb.sh` | host | print adb path (`$ADB` → `PATH` → SDK → Downloads); exit 1 with install hint if missing |
+| `scripts/host-check.sh` | host | read-only preflight: adb, single authorized device, `pm list users`, current user, `dumpsys battery`; PASS/FAIL summary |
+| `scripts/setup-guest.sh` | host | create/reuse Guest profile, enable Terminal for it, verify, print `GUEST_ID=<n>` last |
+| `scripts/send-line.py` | host | type one command line into Terminal via `adb shell input`; `--focus` only when keyboard is down; `--stdin` supported |
+| `scripts/set-charge-limit.sh` | host | native 80% limit on user 0 (or `--user`), order enforced, read-back + battery print |
+| `scripts/verify.sh` | host | end-to-end verification; PASS/FAIL summary; non-zero exit on failure |
+| `scripts/vm-bootstrap.sh` | VM (droid) | apt tmux + openssh-server, optional pubkey file, Port 8022 drop-in, restart ssh, `ss -tln` |
+| `scripts/vm-diagnose-docker.sh` | VM (droid/sudo) | kernel config + unshare + veth + cgroup probes → `DOCKER_KERNEL_OK` / `DOCKER_KERNEL_MISSING` |
+| `scripts/vm-install-docker.sh` | VM (droid) | iptables-legacy, Docker apt repo, Docker CE, docker group, enable service, versions |
+
+All shell scripts use `#!/usr/bin/env bash`, `set -euo pipefail`, and comments
+explaining the non-obvious choices (charge-limit key order, iptables-legacy,
+Port 8022, the tap/paste trap). `send-line.py` uses only the Python 3 standard
+library.
+
+---
+
+## 14. Consolidated troubleshooting table
+
+| Signature | Likely cause | Fix |
+|---|---|---|
+| `adb devices` empty | cable, USB mode, USB debugging off | data-capable cable, *File transfer* mode, USB debugging ON in owner profile, unlock phone |
+| `unauthorized` | RSA prompt not accepted | unlock, tap Allow; `adb kill-server; adb start-server` if no dialog |
+| `offline` | adb/cable glitch | restart adb server, another cable/port |
+| multiple devices | extras/emulator | unplug extras |
+| `pm create-user` not `Success: created user id <n>` | profile limit / existing profiles | inspect `pm list users`, `dumpsys user`; do not remove users; ask the owner |
+| Terminal missing in Guest launcher | guest not running or package disabled for that user | `scripts/setup-guest.sh`; switch to Guest; reopen launcher |
+| `input text` does nothing | keyboard down / Terminal not focused | check `mInputShown`; use `--focus` only when down; screenshot |
+| previous command appears pasted | tap while keyboard up hit paste icon | clear with DEL keyevents; screenshot; resend without `--focus` |
+| keys ignored after `systemctl status` | in `less` | send `q`; use `--no-pager` |
+| `wc -c ~/.ssh/authorized_keys` = 0 | key never typed / line mangled | retype the `echo '<pubkey>' > ...` line; screenshot; recheck |
+| SSH `Permission denied (publickey,password)` | empty `authorized_keys`, wrong perms, wrong key offered | `wc -c` ~101, `ls -l` droid/600; `-i ~/.ssh/id_ed25519_pixel -o IdentitiesOnly=yes` |
+| SSH `Connection closed by 127.0.0.1` | Port control off / VM not running / sshd not listening | check `ss -tln` in VM; Port control 8022 ON; redo forward |
+| SSH `Connection refused` | nothing on host-side forward | start Terminal (VM); `verify.sh` recreates forward |
+| `adb forward` cannot bind | stale forward | `adb forward --remove tcp:8022` then re-add |
+| `Host key verification failed` for `[127.0.0.1]:8022` | VM (or its host key) was recreated | drop that `known_hosts` line and reconnect |
+| `Missing privilege separation directory: /run/sshd` | `/run` tmpfs, dir absent | `sudo mkdir -p /run/sshd`; restart ssh |
+| sshd listens on 22 only | drop-in missing/not read | `/etc/ssh/sshd_config.d/8022.conf` = `Port 8022`; `sudo sshd -t`; restart `ssh.service`; no ssh.socket override |
+| `systemctl restart ssh.service` fails | config or port conflict | `sudo sshd -t`; fallback `sudo /usr/sbin/sshd -p 8022`; check `ss -tln` |
+| VM dies on screen-off | Keep awake OFF | Terminal gear → Keep awake ON |
+| ~959 MB RAM / OOM | memory not raised or VM not restarted | set ~4 GB, restart VM, `free -m` ~3875 |
+| pushed file missing in `/mnt/shared/Download` | guest virtiofs view is empty | type it, or `scp` after SSH |
+| `DOCKER_KERNEL_MISSING` | kernel lacks option | stop; custom guest kernel needed (unverified) |
+| dockerd nftables error lines | nft backend probing | harmless with iptables-legacy; verify `iptables --version` |
+| docker socket permission denied | shell predates `usermod -aG docker droid` | new SSH session / `newgrp docker` |
+| Cannot connect to Docker daemon | service not running | `sudo systemctl enable --now docker`; check journal |
+| charge limit not holding | key order reversed / wrong user | rerun `scripts/set-charge-limit.sh` |
+| charges to 100% sometimes | calibration cycle | expected ~every 10th cycle |
+| SSH fails after phone reboot | owner not unlocked, Guest not started, Terminal not open | unlock owner, switch to Guest, open Terminal, `verify.sh` |
+| `pkill -f` killed own shell | pattern matched caller | kill by pid only |
+| tmux gone after VM restart | expected | `tmux new -As dev` |
+| containers stopped after VM restart | no restart policy | `--restart unless-stopped` |
+| LAN can't reach VM | NAT-tethered; `10.x` changes per boot | USB adb forward; optional Tailscale in VM |
+
+---
+
+## 15. Guardrails (repeat)
+
+- Never tap "Remove guest" / never `pm remove-user` / never `pm clear`.
+- Never assume `<guest_id>`; parse it from `setup-guest.sh` / `pm list users`.
+- Never type into Terminal without confirming the keyboard state and checking
+  a screenshot afterwards.
+- Never use single quotes in `send-line.py` payloads; never `adb push` into
+  the VM.
+- Never install Docker before `DOCKER_KERNEL_OK`.
+- Never reverse the charge-limit key order.
+- Never use `ssh.socket` overrides or `pkill -f`.
+- Never root, unlock the bootloader, or flash custom images/kernels.
+- Never commit keys, serials, tokens, screenshots or `.env` files.
