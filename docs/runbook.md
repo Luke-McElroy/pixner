@@ -149,15 +149,24 @@ Notes:
 
 - The launcher icon only resolves once the Guest profile is actually running.
   A missing icon while you are still in the owner profile is expected.
+- **Never create the Guest through the phone UI.** A Guest created through the
+  phone UI is ephemeral: in a fresh-guest replication it was auto-removed after
+  switching away and the owner returning, and the guest id churned. The
+  persistent path is `scripts/setup-guest.sh` from the owner profile
+  (`pm create-user --guest Guest`), which persisted across owner switches and
+  VM restarts. If `<guest_id>` changes between runs, re-run the script and
+  report the new `GUEST_ID=<n>` — never remove any user.
 - If user creation fails (output is not `Success: created user id <n>`), do not
   remove anything. Inspect `pm list users` / `dumpsys user` for an existing
   profile or a profile limit and decide with the owner.
 
 **Guardrail — never "Remove guest".** The guest is persistent while the
 system's "All guests ephemeral" setting is false (verified), which is what
-makes the server survive reboots. Tapping "Remove guest" (or `pm remove-user`)
-deletes the profile and with it the VM disk, the SSH key and all Docker
-images. Switch profiles only with the Quick Settings user tile.
+makes the server survive reboots; a guest created by `setup-guest.sh` in the
+owner profile persisted across owner switches and VM restarts, whereas a
+UI-created guest was observed auto-removed. Tapping "Remove guest" (or
+`pm remove-user`) deletes the profile and with it the VM disk, the SSH key and
+all Docker images. Switch profiles only with the Quick Settings user tile.
 
 Exit criteria: `installed=true enabled=1 for user <guest_id>`, the package is
 listed by `pm list packages --user <guest_id> -e`, and the last line is
@@ -179,8 +188,20 @@ Nothing here is scriptable reliably: ADB lives in the owner profile, and the
 first-launch prompts are UI. The agent can poll
 `adb shell am get-current-user` to see the switch to `<guest_id>` and can take
 a screenshot (`adb exec-out screencap -p > shot.png`) to confirm the shell
-prompt (`droid@...:~$`). Do not try `am start` to launch Terminal; the owner
-tapping the icon is the supported path.
+prompt (`droid@...:~$`).
+
+Prefer the owner tapping the launcher icon. The fresh Guest home screen can be
+bare, with no pinned Terminal icon even though the package is `installed=true
+enabled=1` and the launcher intent resolves; in that case launch it with:
+
+```bash
+adb shell am start --user <guest_id> \
+  -n com.android.virtualization.terminal/.new2.ui.MainActivity
+```
+
+This fallback was proven on a fresh guest (used twice, including after a VM
+restart). It does not bypass the owner's taps: the owner still accepts the
+permission prompts and the ~607 MB Install consent.
 
 What the VM looks like when it is up (verified):
 
@@ -248,12 +269,28 @@ command into your line and silently corrupts it. So:
   empty). Keys and scripts must be typed or fetched from inside the VM.
 
 Verify memory by typing `free -m` and screenshotting: the `Mem:` total should
-be ~3800 MB (3875 observed) after the restart. Keep awake and Port control
-have no adb-readable state; the owner confirms them now, and Port control is
-proven for real when SSH connects in the next phase.
+be ~3800 MB (3875 observed) after the restart.
 
-Exit criteria: `free -m` shows ~3800+ MB after a VM restart; owner confirms
-Keep awake ON and Port 8022 ON.
+The app settings are machine-verifiable too, with uiautomator in the Guest
+profile:
+
+```bash
+ADB_BIN="$(bash scripts/find-adb.sh)"
+"$ADB_BIN" shell uiautomator dump --user <guest_id> /sdcard/ui.xml
+"$ADB_BIN" exec-out cat /sdcard/ui.xml
+```
+
+The dump exposes the text values: **Memory size** (e.g. `4.0 GB`), **Keep
+awake** (`Off`, or the chosen value such as `1 day`), and on Security → **Port
+control** `Saved allowed ports` with `unknown (8022)` entries and the
+Auto-forward toggle `checked="false"`. The Keep awake dialog offers
+Off/1min/5min/10min/30min/1h/2h/6h/1day with OK/Cancel. Re-dump before every
+tap — bounds are page-specific. Screenshots still matter, and Port control is
+proven end-to-end only when SSH connects in Phase 5.
+
+Exit criteria: `free -m` shows ~3800+ MB after a VM restart; the `uiautomator`
+dump shows Memory size ~4.0 GB, Keep awake at a duration (e.g. `1 day`, not
+`Off`), and Port control listing 8022; owner confirmation welcome.
 
 ---
 
@@ -527,7 +564,10 @@ charging:
 
 Roughly every 10th cycle the phone performs a full 100% calibration charge by
 design; a 100% reading now and then is not a failure. If the battery is below
-80 when you enable the limit, it will simply charge to 80 first.
+80 when you enable the limit, it will simply charge to 80 first. Charging while
+the phone is **powered off** bypasses the limit and can reach 100%: the limit
+applies once the OS is booted, and a 100% battery will not self-discharge back
+to 80% while plugged in.
 
 Limitations: there is **no `cmd battery`** command for this, and arbitrary
 percentages (70%, etc.) would require root, which is unavailable on a stock
@@ -543,7 +583,7 @@ completeness and warns when you target anything other than 0.
 |---|---|---|
 | `adaptive_charging_enabled=0` doesn't read back | write went to another user | re-run the script (user 0); check `adb shell settings get --user 0 secure adaptive_charging_enabled` |
 | limit not holding | keys written in reverse order | re-run `scripts/set-charge-limit.sh` |
-| still charging to 100% | calibration cycle (~every 10th) or battery below 80 charging up | wait; re-check with the script |
+| still charging to 100% | calibration cycle (~every 10th), battery below 80 charging up, or charged while the phone was powered off (the limit applies with the OS booted) | leave the keys as-is; wait, or re-check once below 80 / OS booted; it will not self-discharge to 80% on AC |
 
 Exit criteria: both keys read back `0` and `1`; battery summary settles at
 policy 2 / level 80 / status 4 / Charging state 4.
@@ -556,7 +596,7 @@ What was verified about persistence:
 
 | Thing | Survives phone reboot / power-off? | Notes |
 |---|---|---|
-| Guest profile | Yes | type `full.GUEST`; `All guests ephemeral: false`; persists until someone taps "Remove guest" |
+| Guest profile | Yes | type `full.GUEST`; `All guests ephemeral: false`; created with `scripts/setup-guest.sh` (`pm create-user --guest`) — a Guest created through the phone UI was observed auto-removed after switching away; persists until someone taps "Remove guest" |
 | VM disk (code, apt packages, Docker images, stopped containers, `~/.ssh`, `/etc/ssh/sshd_config.d/8022.conf`) | Yes | it is the guest's storage, FBE-encrypted at rest |
 | `ssh.service` | Yes — autostarts when the VM boots | enabled, reads `Port 8022` drop-in; verified via force-stop/relaunch Terminal |
 | `docker.service` | Yes — autostarts when the VM boots | enabled |
@@ -652,7 +692,8 @@ library.
 | `offline` | adb/cable glitch | restart adb server, another cable/port |
 | multiple devices | extras/emulator | unplug extras |
 | `pm create-user` not `Success: created user id <n>` | profile limit / existing profiles | inspect `pm list users`, `dumpsys user`; do not remove users; ask the owner |
-| Terminal missing in Guest launcher | guest not running or package disabled for that user | `scripts/setup-guest.sh`; switch to Guest; reopen launcher |
+| Guest disappears / `<guest_id>` changes between runs | Guest was created through the phone UI (ephemeral; observed auto-removed after switching away) | run `scripts/setup-guest.sh` from the owner profile (`pm create-user --guest`), parse the new `GUEST_ID=<n>`; never remove users |
+| Terminal missing in Guest launcher | guest not running, package disabled for that user, or fresh Guest home screen is bare (icon not pinned) | `scripts/setup-guest.sh`; switch to Guest; if the icon is missing/not pinned, launch with `adb shell am start --user <guest_id> -n com.android.virtualization.terminal/.new2.ui.MainActivity` (owner still taps the first-run prompts) |
 | `input text` does nothing | keyboard down / Terminal not focused | check `mInputShown`; use `--focus` only when down; screenshot |
 | previous command appears pasted | tap while keyboard up hit paste icon | clear with DEL keyevents; screenshot; resend without `--focus` |
 | keys ignored after `systemctl status` | in `less` | send `q`; use `--no-pager` |
@@ -673,7 +714,7 @@ library.
 | docker socket permission denied | shell predates `usermod -aG docker droid` | new SSH session / `newgrp docker` |
 | Cannot connect to Docker daemon | service not running | `sudo systemctl enable --now docker`; check journal |
 | charge limit not holding | key order reversed / wrong user | rerun `scripts/set-charge-limit.sh` |
-| charges to 100% sometimes | calibration cycle | expected ~every 10th cycle |
+| charges to 100% sometimes | calibration cycle (~every 10th), battery below 80 charging up, or charging while powered off (the limit applies with the OS booted) | leave keys as-is; re-check once below 80 / OS booted; it will not self-discharge to 80% on AC |
 | SSH fails after phone reboot | owner not unlocked, Guest not started, Terminal not open | unlock owner, switch to Guest, open Terminal, `verify.sh` |
 | `pkill -f` killed own shell | pattern matched caller | kill by pid only |
 | tmux gone after VM restart | expected | `tmux new -As dev` |
@@ -686,6 +727,7 @@ library.
 
 - Never tap "Remove guest" / never `pm remove-user` / never `pm clear`.
 - Never assume `<guest_id>`; parse it from `setup-guest.sh` / `pm list users`.
+- Never create the Guest through the phone UI; use `scripts/setup-guest.sh`.
 - Never type into Terminal without confirming the keyboard state and checking
   a screenshot afterwards.
 - Never use single quotes in `send-line.py` payloads; never `adb push` into
