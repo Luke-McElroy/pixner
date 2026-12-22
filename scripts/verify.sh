@@ -114,7 +114,7 @@ fi
 if [[ -n "${GUEST_ID}" ]]; then
   pkg_dump="$(adb_shell dumpsys package "${TERMINAL_PKG}" 2>/dev/null || true)"
   user_state="$(printf '%s\n' "${pkg_dump}" | awk -v uid="${GUEST_ID}" '
-    $0 ~ "^[[:space:]]*User " uid ":" { inside = 1; next }
+    $0 ~ "^[[:space:]]*User " uid ":" { inside = 1; print; next }
     inside && $0 ~ "^[[:space:]]*User [0-9]+:" { inside = 0 }
     inside { print }
   ')"
