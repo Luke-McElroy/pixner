@@ -1,0 +1,9 @@
+services:
+  hello:
+    image: nginx:alpine
+    container_name: pixel-hello
+    restart: unless-stopped
+    ports:
+      - "8023:80"
+    volumes:
+      - ./site:/usr/share/nginx/html:ro
