@@ -96,7 +96,7 @@ adb_shell pm enable --user "${guest_id}" "${TERMINAL_PKG}" >/dev/null || true
 # --- verify 1: dumpsys package shows installed=true enabled=1 for this user
 pkg_dump="$(adb_shell dumpsys package "${TERMINAL_PKG}" 2>/dev/null || true)"
 user_state="$(printf '%s\n' "${pkg_dump}" | awk -v uid="${guest_id}" '
-  $0 ~ "^[[:space:]]*User " uid ":" { inside = 1; next }
+  $0 ~ "^[[:space:]]*User " uid ":" { inside = 1; print; next }
   inside && $0 ~ "^[[:space:]]*User [0-9]+:" { inside = 0 }
   inside { print }
 ')"
