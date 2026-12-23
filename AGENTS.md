@@ -296,12 +296,25 @@ after each, and wait for the prompt to return after the long ones:
    this image and reads the drop-in. If this command fails, fall back to
    `sudo /usr/sbin/sshd -p 8022` (works until the next VM boot; the enabled
    service takes over then). Do **not** add an `ssh.socket` override.
-7. `sudo ss -tln` — expect `0.0.0.0:8022` and `[::]:8022`. Port 22 may also be
-   listed; it is unreachable through the forwarder and can be ignored.
+7. `sudo ss -tln` — expect `0.0.0.0:8022` and `[::]:8022`. A fresh Guest
+   showed only those two (no `:22`); seeing only 8022 is the observed result
+   and is fine — do not chase port 22.
 
 These steps mirror `scripts/vm-bootstrap.sh`, which you can run inside the VM
 instead if you can fetch it there (`curl`). If the VM had to be bootstrapped
 by hand, that is fine — the result is what matters.
+
+**Key-only SSH hardening (manual — NOT automated in `scripts/vm-bootstrap.sh`).**
+After the `Port 8022` drop-in works, write
+`/etc/ssh/sshd_config.d/99-pixel-keyonly.conf` containing exactly
+`PasswordAuthentication no`, `KbdInteractiveAuthentication no`,
+`PubkeyAuthentication yes`, `PermitRootLogin no`, `AuthenticationMethods publickey`
+(one per line). Then `sudo sshd -t`, `sudo systemctl restart ssh.service`, and
+`sudo sshd -T | grep -Ei '^(passwordauthentication|kbdinteractiveauthentication|pubkeyauthentication|permitrootlogin|authenticationmethods) '`
+must show `no`/`no`/`yes`/`no`/`publickey` (also in `docs/runbook.md`).
+Confirm key login still works; a password-only attempt (`ssh -o PubkeyAuthentication=no -o PreferredAuthentications=password ...`) must be refused
+with `Permission denied (publickey)`. Persists on the VM disk under
+`/etc/ssh/sshd_config.d/`.
 
 Now from the host:
 
@@ -326,6 +339,11 @@ Failure signatures, quick form (full table at the end):
   truncated, owned by the wrong user, or the wrong host key is being offered.
 - `Connection refused` → nothing is listening on the host-side port (VM /
   Terminal not running, or no `adb forward`).
+- `REMOTE HOST IDENTIFICATION HAS CHANGED! ... Offending ECDSA key in
+  known_hosts` → new VM, new host key, stale `[127.0.0.1]:8022` entry: run
+  `ssh-keygen -R '[127.0.0.1]:8022'` on the host and reconnect (`accept-new` is
+  fine for this loopback-only setup). Never disable host-key checking globally
+  or add `StrictHostKeyChecking=no` as a standing setting.
 
 Exit criteria: the ssh command returns uid 1000 (`droid`) and the tmux
 version. **From here on, do everything through SSH instead of typing.**
@@ -419,6 +437,14 @@ and a 100% battery will not self-discharge back to 80% on AC.
 Exit criteria: both keys read back `0` and `1`, and the battery print shows the
 limit policy (or is charging toward 80 with the settings confirmed).
 
+Owner-scoped vs guest-scoped state: the owner profile (user 0) holds the 80%
+charge-limit keys and USB debugging — these survive a guest wipe/recreate. The
+Guest profile holds Terminal enablement and app settings (memory, Keep awake,
+saved ports); the whole VM disk (`~/.ssh/authorized_keys`,
+`/etc/ssh/sshd_config.d/*.conf` drop-ins, apt packages, Docker images) is guest
+storage and is lost if the Guest is removed/recreated — so removing a guest
+loses the server but not the charge limit.
+
 ## Phase 8 — Persistence check and final verification
 
 1. **Restart the VM and prove autostart.** Force-stop the Terminal app, then
@@ -511,6 +537,8 @@ the device serial or any key material.
 | SSH `Permission denied (publickey,password)` | empty `authorized_keys`, wrong owner/mode, or host offered the wrong key | in VM: `wc -c` ~101, `ls -l` shows `droid` + `-rw-------`; on host use `-i ~/.ssh/id_ed25519_pixel -o IdentitiesOnly=yes` |
 | SSH `Connection closed by 127.0.0.1` | forwarder or sshd not up | Terminal Port control 8022 ON; VM running; in VM `ss -tln` shows `:8022`; redo `adb forward tcp:8022 tcp:8022` |
 | SSH `Connection refused` | nothing listening on the host-side forwarded port | start/restart the Terminal app (VM), then `verify.sh` (recreates the forward) |
+| `REMOTE HOST IDENTIFICATION HAS CHANGED! ... Offending ECDSA key in known_hosts` | fresh VM generated a new SSH host key; old `[127.0.0.1]:8022` entry stale | on the host `ssh-keygen -R '[127.0.0.1]:8022'`, reconnect (`accept-new` fine for loopback); never disable host-key checking globally or set `StrictHostKeyChecking=no` as a standing setting |
+| `pm list packages --user <guest_id> -e` passes and Terminal runs, but `setup-guest.sh`/`verify.sh` says terminal not enabled | `dumpsys` puts `installed=true enabled=1` on the `User <id>:` header line itself; an awk extractor once skipped that line (`next` without print). Fixed in both scripts | if it recurs, compare the extractors in `setup-guest.sh` and `verify.sh`; both must print the `User <guest_id>:` header line, and keep them consistent |
 | `adb forward` fails: cannot bind listener | stale forward on tcp:8022 | `adb forward --remove tcp:8022` then `adb forward tcp:8022 tcp:8022` |
 | sshd: `Missing privilege separation directory: /run/sshd` | `/run` is tmpfs, dir absent | `sudo mkdir -p /run/sshd` then restart ssh |
 | `systemctl restart ssh.service` fails | service/port conflict or config issue | check `sudo sshd -t`; fall back to `sudo /usr/sbin/sshd -p 8022`; check `ss -tln` |

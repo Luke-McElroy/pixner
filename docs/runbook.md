@@ -371,8 +371,9 @@ public key file passed as `$1`, for when you can fetch the repo inside the VM):
   as `tcp:8022 → tcp:8022`. The drop-in
   `/etc/ssh/sshd_config.d/8022.conf` is read because Debian's `sshd_config`
   includes `sshd_config.d/*.conf` at the top; the stock config is untouched.
-  (sshd ends up listening on 22 and 8022; 22 is unreachable through the
-  forwarder and harmless.)
+  On the fresh Guest, `ss -tln` showed only `0.0.0.0:8022` and `[::]:8022`
+  (no `:22`) — that is the observed fresh-guest result and is fine; do not
+  chase port 22.
 - **`ssh.service`, not `ssh.socket`** — on this image `ssh.service` is enabled
   and runs standalone. A `ListenStream` drop-in on `ssh.socket` has no effect
   while the service is active, so configuring the port via the socket unit
@@ -386,7 +387,8 @@ public key file passed as `$1`, for when you can fetch the repo inside the VM):
 
 ### Verify inside the VM
 
-`sudo ss -tln` should show `0.0.0.0:8022` and `[::]:8022`.
+`sudo ss -tln` should show `0.0.0.0:8022` and `[::]:8022`. A fresh Guest
+showed only those (no `:22`), which is fine — do not chase port 22.
 
 ### Verify from the host
 
@@ -411,7 +413,33 @@ Expect `uid=1000(droid) gid=1000(droid) ...`, `tmux 3.5a`, and the kernel line
 | `Connection refused` | nothing listening on the host-side forward | VM/Terminal not running or no forward. Start Terminal, recreate forward |
 | `Permission denied (publickey,password)` | `authorized_keys` empty/truncated, wrong owner/mode, or the wrong host key was offered | `wc -c ~/.ssh/authorized_keys` (~101), `ls -l` (droid, 600); use `-i ~/.ssh/id_ed25519_pixel -o IdentitiesOnly=yes` |
 | `adb forward` → `cannot bind listener: Address already in use` | stale forward on tcp:8022 | `adb forward --remove tcp:8022`, then re-add |
-| `Host key verification failed` | old fingerprint for 127.0.0.1:[8022] from a previous VM | remove the `[127.0.0.1]:8022` line from `~/.ssh/known_hosts` (the VM was recreated) and reconnect |
+| `Host key verification failed` / `REMOTE HOST IDENTIFICATION HAS CHANGED! ... Offending ECDSA key in known_hosts` | fresh VM generated a new SSH host key; old `[127.0.0.1]:8022` entry is stale | `ssh-keygen -R '[127.0.0.1]:8022'` on the host, then reconnect (`accept-new` is fine for this loopback-only setup). Never disable host-key checking globally or add `StrictHostKeyChecking=no` as a standing setting |
+
+### Key-only SSH hardening (manual, not in `vm-bootstrap.sh`)
+
+This hardening is **not yet automated in `scripts/vm-bootstrap.sh`**; do it by
+hand after the `Port 8022` drop-in works. Write
+`/etc/ssh/sshd_config.d/99-pixel-keyonly.conf` containing exactly:
+
+```
+PasswordAuthentication no
+KbdInteractiveAuthentication no
+PubkeyAuthentication yes
+PermitRootLogin no
+AuthenticationMethods publickey
+```
+
+Then `sudo sshd -t`, `sudo systemctl restart ssh.service`, and `sudo sshd -T | grep -Ei '^(passwordauthentication|kbdinteractiveauthentication|pubkeyauthentication|permitrootlogin|authenticationmethods) '`
+— expect `no` / `no` / `yes` / `no` / `publickey`. Confirm your key login still
+works, and that a password-only attempt is refused with
+`Permission denied (publickey)`:
+
+```bash
+ssh -p 8022 -i ~/.ssh/id_ed25519_pixel -o IdentitiesOnly=yes \
+  -o PubkeyAuthentication=no -o PreferredAuthentications=password droid@127.0.0.1
+```
+
+It persists on the VM disk under `/etc/ssh/sshd_config.d/`.
 
 From here on, use SSH for everything. Copy the VM-side scripts over:
 
@@ -592,7 +620,13 @@ policy 2 / level 80 / status 4 / Charging state 4.
 
 ## 11. Phase 8 — Persistence and what survives what
 
-What was verified about persistence:
+What was verified about persistence. **Owner-scoped vs guest-scoped state:**
+the owner profile (user 0) holds the 80% charge-limit keys and USB debugging —
+these survive a guest wipe/recreate. The Guest profile holds Terminal
+enablement and app settings (memory, Keep awake, saved ports); the whole VM
+disk (`~/.ssh/authorized_keys`, `/etc/ssh/sshd_config.d/*.conf` drop-ins, apt
+packages, Docker images) is guest storage and is lost if the Guest is removed
+or recreated — removing a guest loses the server but not the charge limit.
 
 | Thing | Survives phone reboot / power-off? | Notes |
 |---|---|---|
@@ -694,6 +728,7 @@ library.
 | `pm create-user` not `Success: created user id <n>` | profile limit / existing profiles | inspect `pm list users`, `dumpsys user`; do not remove users; ask the owner |
 | Guest disappears / `<guest_id>` changes between runs | Guest was created through the phone UI (ephemeral; observed auto-removed after switching away) | run `scripts/setup-guest.sh` from the owner profile (`pm create-user --guest`), parse the new `GUEST_ID=<n>`; never remove users |
 | Terminal missing in Guest launcher | guest not running, package disabled for that user, or fresh Guest home screen is bare (icon not pinned) | `scripts/setup-guest.sh`; switch to Guest; if the icon is missing/not pinned, launch with `adb shell am start --user <guest_id> -n com.android.virtualization.terminal/.new2.ui.MainActivity` (owner still taps the first-run prompts) |
+| `pm list packages --user <guest_id> -e` passes and Terminal runs, but `setup-guest.sh`/`verify.sh` says terminal not enabled | false negative: `dumpsys` puts `installed=true enabled=1` on the `User <id>:` header line itself, and an awk extractor once skipped that line (`next` without print). Fixed in both scripts | if it recurs, compare the extractors in `setup-guest.sh` and `verify.sh`; both must print the `User <guest_id>:` header line, and keep them consistent |
 | `input text` does nothing | keyboard down / Terminal not focused | check `mInputShown`; use `--focus` only when down; screenshot |
 | previous command appears pasted | tap while keyboard up hit paste icon | clear with DEL keyevents; screenshot; resend without `--focus` |
 | keys ignored after `systemctl status` | in `less` | send `q`; use `--no-pager` |
@@ -702,7 +737,7 @@ library.
 | SSH `Connection closed by 127.0.0.1` | Port control off / VM not running / sshd not listening | check `ss -tln` in VM; Port control 8022 ON; redo forward |
 | SSH `Connection refused` | nothing on host-side forward | start Terminal (VM); `verify.sh` recreates forward |
 | `adb forward` cannot bind | stale forward | `adb forward --remove tcp:8022` then re-add |
-| `Host key verification failed` for `[127.0.0.1]:8022` | VM (or its host key) was recreated | drop that `known_hosts` line and reconnect |
+| `Host key verification failed` / `REMOTE HOST IDENTIFICATION HAS CHANGED! ... Offending ECDSA key in known_hosts` | fresh VM has a new host key; old `[127.0.0.1]:8022` entry stale | `ssh-keygen -R '[127.0.0.1]:8022'` on the host, reconnect (`accept-new` fine for loopback); never disable host-key checking globally or set `StrictHostKeyChecking=no` as a standing setting |
 | `Missing privilege separation directory: /run/sshd` | `/run` tmpfs, dir absent | `sudo mkdir -p /run/sshd`; restart ssh |
 | sshd listens on 22 only | drop-in missing/not read | `/etc/ssh/sshd_config.d/8022.conf` = `Port 8022`; `sudo sshd -t`; restart `ssh.service`; no ssh.socket override |
 | `systemctl restart ssh.service` fails | config or port conflict | `sudo sshd -t`; fallback `sudo /usr/sbin/sshd -p 8022`; check `ss -tln` |
