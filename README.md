@@ -106,6 +106,9 @@ Everything below was confirmed end-to-end on a real, stock, unrooted Pixel 6
   why it works that way, and the exact error signatures when it doesn't.
 - [`AGENTS.md`](AGENTS.md) — the agent-facing operating instructions,
   guardrails, failure-handling table and final verification commands.
+- [`docs/run-your-app.md`](docs/run-your-app.md) — agent handoff for deploying
+  your own app + Dockerfile onto an already-set-up phone: build for arm64,
+  run, expose to the host, verify.
 - [`SECURITY.md`](SECURITY.md) — threat notes for a private server on a phone.
 
 ## Repo layout
@@ -118,7 +121,8 @@ pixel-vps/
 ├── LICENSE                    MIT
 ├── .gitignore                 keys, env files, screenshots, caches
 ├── docs/
-│   └── runbook.md             detailed human runbook
+│   ├── runbook.md             detailed human runbook
+│   └── run-your-app.md        agent handoff: deploy your own app on the phone
 └── scripts/
     ├── find-adb.sh            locate adb ($ADB, PATH, SDK, Downloads)
     ├── host-check.sh          read-only preflight: device, users, battery
