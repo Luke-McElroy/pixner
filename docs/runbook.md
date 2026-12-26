@@ -17,8 +17,8 @@ HOST (macOS / Linux)                    PHONE (stock Android, no root)
 ┌───────────────────────┐               ┌──────────────────────────────────────────────┐
 │ ssh -p 8022 -i KEY    │               │ OWNER profile (user 0)                        │
 │   droid@127.0.0.1     │               │   • USB debugging / adb authorized here only  │
-│          │            │               │   • Developer options, charge limit keys      │
-│   adb forward         │  USB cable    │                                               │
+│          │            │               │   • Developer options (owner only)            │
+│   adb forward         │  USB cable    │   • charge-limit keys: per-user (owner+Guest) │
 │   tcp:8022 → tcp:8022 │◄─────────────►│ GUEST profile (full.GUEST, ephemeral=false)   │
 │          │            │               │   • Terminal app (com.android.virtualization  │
 │   adb shell / input   │               │       .terminal) — enabled for this user     │
@@ -562,22 +562,37 @@ Exit criteria: `DOCKER_KERNEL_OK`; `docker --version` shows 29.x;
 ## 10. Phase 7 — Native 80% charge limit
 
 ```bash
-bash scripts/set-charge-limit.sh          # writes to user 0 (the owner)
+bash scripts/set-charge-limit.sh          # user 0 (owner) AND the Guest profile (if present)
 ```
 
-The limit is two `Settings.Secure` keys, writable over adb on a stock phone:
+The limit is two `Settings.Secure` keys per Android user, writable over adb on
+a stock phone. They are **per-user**, and charging is governed by the
+**foreground user's** copy — on this server normally the Guest profile — so the
+script writes the ordered pair for user 0 and then the same ordered pair for
+the Guest user (guest id discovered from `cmd user list -v` / `dumpsys user` /
+`pm list users`, same parse as `setup-guest.sh`/`verify.sh`; `GUEST_ID=<n>`
+overrides). For **each** user, **in this order**:
 
 ```
-settings put --user 0 secure adaptive_charging_enabled 0     # FIRST
-settings put --user 0 secure charge_optimization_mode 1      # SECOND (1 = Limit to 80%)
+settings put --user <id> secure adaptive_charging_enabled 0     # FIRST
+settings put --user <id> secure charge_optimization_mode 1      # SECOND (1 = Limit to 80%)
 ```
 
 **Why the order matters.** Adaptive Charging and the 80% limit are two
 controllers for the same charge profile. While Adaptive Charging is enabled,
 its logic wins and `charge_optimization_mode` does not take effect the way you
 expect. Disabling Adaptive Charging first and only then selecting the limit is
-what makes it hold. (The script always writes them in this order and then
-reads both back.)
+what makes it hold. (The script always writes them in this order, per user, and
+then reads both back.)
+
+**Why both users (observed 2026-12-26, Guest foreground).** User 0 already had
+`adaptive_charging_enabled=0` and `charge_optimization_mode=1`, yet the battery
+charged 90 → 92% (`status 2`, `Charging policy 1`): the Guest's own copy still
+read `charge_optimization_mode=0` with Adaptive Charging unset. Writing the
+Guest's `adaptive_charging_enabled 0` and then `charge_optimization_mode 1`
+flipped `dumpsys battery` to `Charging policy 2`, `Charging state 4`,
+`status 4` within ~10s, and it held at 93%. A user-0-only copy leaves the phone
+charging past 80% whenever the Guest is in the foreground.
 
 What to expect (verified): on AC power the phone settles at 80% and stops
 charging:
@@ -590,43 +605,56 @@ charging:
   Charging policy: 2
 ```
 
-Roughly every 10th cycle the phone performs a full 100% calibration charge by
-design; a 100% reading now and then is not a failure. If the battery is below
-80 when you enable the limit, it will simply charge to 80 first. Charging while
-the phone is **powered off** bypasses the limit and can reach 100%: the limit
-applies once the OS is booted, and a 100% battery will not self-discharge back
-to 80% while plugged in.
+If the battery is already above 80 when the keys are applied it holds where it
+is and does not discharge down to 80 on AC (observed: held at 93%) — expected.
+Roughly every 10th cycle (about every 1–2 weeks) the phone performs a full 100%
+calibration charge by design, even with the limit on; a 100% reading now and
+then is not a failure. If the battery is below 80 when you enable the limit, it
+will simply charge to 80 first. Charging while the phone is **powered off**
+bypasses the limit and can reach 100%: the limit applies once the OS is booted,
+and a 100% battery will not self-discharge back to 80% while plugged in.
 
 Limitations: there is **no `cmd battery`** command for this, and arbitrary
 percentages (70%, etc.) would require root, which is unavailable on a stock
 phone. 80% is the only native choice.
 
-The setting is per-user; the script defaults to user 0 (the owner), which is
-the only profile that matters for charging. `--user <n>` exists for
-completeness and warns when you target anything other than 0.
+With no arguments the script writes user 0 and the Guest profile if one exists
+(if no Guest exists yet, user 0 only). `--user <n>` writes only that single
+explicit user. It reads both keys back per user, prints a PASS line per user,
+and fails (non-zero) if any targeted user's read-back differs. `verify.sh`
+also reads back both user 0's and the Guest's copies.
 
 **Signatures**
 
 | Signature | Cause | Fix |
 |---|---|---|
-| `adaptive_charging_enabled=0` doesn't read back | write went to another user | re-run the script (user 0); check `adb shell settings get --user 0 secure adaptive_charging_enabled` |
-| limit not holding | keys written in reverse order | re-run `scripts/set-charge-limit.sh` |
-| still charging to 100% | calibration cycle (~every 10th), battery below 80 charging up, or charged while the phone was powered off (the limit applies with the OS booted) | leave the keys as-is; wait, or re-check once below 80 / OS booted; it will not self-discharge to 80% on AC |
+| `adaptive_charging_enabled=0` doesn't read back | write went to another user, or adb error | re-run the script (it writes user 0 and the Guest); check `adb shell settings get --user 0 secure adaptive_charging_enabled` and `adb shell settings get --user <guest_id> secure adaptive_charging_enabled` |
+| limit not holding | keys written in reverse order, or only one user's copy set | re-run `scripts/set-charge-limit.sh`; check both users (`--user 0` and `--user <guest_id>`): `adaptive_charging_enabled` = 0 and `charge_optimization_mode` = 1 |
+| battery charged past 80–90% while Guest foreground | only user 0's copy was set; the Guest's copy is the operative one | re-run `scripts/set-charge-limit.sh`; within ~10s dumpsys should show `Charging policy 2` / `status 4` |
+| still charging to 100% | calibration cycle (~every 10th / ~1–2 weeks even with the limit on), battery below 80 charging up, charged while the phone was powered off (the limit applies with the OS booted), or the Guest copy of the keys was unset | if it crossed 80 with the Guest foreground, re-run `scripts/set-charge-limit.sh` and check both users' keys; otherwise leave the keys as-is; wait, or re-check once below 80 / OS booted; it will not self-discharge to 80% on AC |
 
-Exit criteria: both keys read back `0` and `1`; battery summary settles at
-policy 2 / level 80 / status 4 / Charging state 4.
+Exit criteria: both keys read back `0` and `1` for every target user (user 0
+and the Guest), with a PASS line per user; battery summary settles at policy 2
+/ level 80 / status 4 / Charging state 4 (or holds above 80 if it started there).
 
 ---
 
 ## 11. Phase 8 — Persistence and what survives what
 
-What was verified about persistence. **Owner-scoped vs guest-scoped state:**
-the owner profile (user 0) holds the 80% charge-limit keys and USB debugging —
-these survive a guest wipe/recreate. The Guest profile holds Terminal
-enablement and app settings (memory, Keep awake, saved ports); the whole VM
-disk (`~/.ssh/authorized_keys`, `/etc/ssh/sshd_config.d/*.conf` drop-ins, apt
-packages, Docker images) is guest storage and is lost if the Guest is removed
-or recreated — removing a guest loses the server but not the charge limit.
+What was verified about persistence. **Owner-only vs per-user/guest-scoped
+state:** USB debugging and Developer Options live only on the owner profile
+(user 0) and survive a guest wipe/recreate. The 80% charge-limit keys are
+**per-user**: user 0 holds an owner copy and the Guest profile holds a guest
+copy, and the **guest copy is the operative one while the Guest is foreground**.
+Do not treat the charge limit as a single owner-scoped setting: the owner copy
+survives a guest wipe/recreate, but a recreated Guest is a new user with no
+keys of its own — re-run `scripts/set-charge-limit.sh` to re-apply the guest
+copy (it writes user 0 and the Guest in the required order). The Guest profile
+holds Terminal enablement and app settings (memory, Keep awake, saved ports);
+the whole VM disk (`~/.ssh/authorized_keys`, `/etc/ssh/sshd_config.d/*.conf`
+drop-ins, apt packages, Docker images) is guest storage and is lost if the
+Guest is removed or recreated — removing a guest loses the server and the
+guest copy of the charge keys, but not the owner's copy.
 
 | Thing | Survives phone reboot / power-off? | Notes |
 |---|---|---|
@@ -636,7 +664,7 @@ or recreated — removing a guest loses the server but not the charge limit.
 | `docker.service` | Yes — autostarts when the VM boots | enabled |
 | running containers | Only with `--restart unless-stopped` | otherwise they stay stopped/exited |
 | tmux sessions | **No** | a VM stop kills tmux; resume with `tmux new -As dev`; a tmux server inside a container or `--restart`-managed process is a different story |
-| charge limit | Yes | it is a Settings.Secure value stored by Android |
+| charge limit | Yes, per user | per-user `Settings.Secure` copies: user 0's owner copy survives a guest wipe/recreate; the guest copy is the operative one while the Guest is foreground and does **not** survive Guest recreation — a recreated Guest needs it re-applied with `scripts/set-charge-limit.sh` |
 
 ### The force-stop/relaunch test
 
@@ -655,9 +683,9 @@ bash scripts/verify.sh
 
 It checks: adb + single device; Guest profile present; Terminal `installed=true
 enabled=1` for the guest and listed by `pm list packages --user <guest_id> -e`;
-`adaptive_charging_enabled=0` and `charge_optimization_mode=1` on user 0;
-prints the battery summary; (re)creates `adb forward tcp:8022 tcp:8022`; and
-runs over SSH:
+`adaptive_charging_enabled=0` and `charge_optimization_mode=1` on user 0 and
+on the guest user; prints the battery summary; (re)creates `adb forward tcp:8022 tcp:8022`;
+and runs over SSH:
 
 ```
 id; tmux -V; docker --version; docker run --rm hello-world | head -2
@@ -704,7 +732,7 @@ A real cold boot (verified sequence):
 | `scripts/host-check.sh` | host | read-only preflight: adb, single authorized device, `pm list users`, current user, `dumpsys battery`; PASS/FAIL summary |
 | `scripts/setup-guest.sh` | host | create/reuse Guest profile, enable Terminal for it, verify, print `GUEST_ID=<n>` last |
 | `scripts/send-line.py` | host | type one command line into Terminal via `adb shell input`; `--focus` only when keyboard is down; `--stdin` supported |
-| `scripts/set-charge-limit.sh` | host | native 80% limit on user 0 (or `--user`), order enforced, read-back + battery print |
+| `scripts/set-charge-limit.sh` | host | native 80% limit on user 0 **and** the Guest profile (or one explicit `--user`), per-user key order enforced, read-back + battery print |
 | `scripts/verify.sh` | host | end-to-end verification; PASS/FAIL summary; non-zero exit on failure |
 | `scripts/vm-bootstrap.sh` | VM (droid) | apt tmux + openssh-server, optional pubkey file, Port 8022 drop-in, restart ssh, `ss -tln` |
 | `scripts/vm-diagnose-docker.sh` | VM (droid/sudo) | kernel config + unshare + veth + cgroup probes → `DOCKER_KERNEL_OK` / `DOCKER_KERNEL_MISSING` |
@@ -748,8 +776,8 @@ library.
 | dockerd nftables error lines | nft backend probing | harmless with iptables-legacy; verify `iptables --version` |
 | docker socket permission denied | shell predates `usermod -aG docker droid` | new SSH session / `newgrp docker` |
 | Cannot connect to Docker daemon | service not running | `sudo systemctl enable --now docker`; check journal |
-| charge limit not holding | key order reversed / wrong user | rerun `scripts/set-charge-limit.sh` |
-| charges to 100% sometimes | calibration cycle (~every 10th), battery below 80 charging up, or charging while powered off (the limit applies with the OS booted) | leave keys as-is; re-check once below 80 / OS booted; it will not self-discharge to 80% on AC |
+| charge limit not holding (battery charging past 80–90%) | key order reversed, or only one user's copy set (user 0 set, Guest foreground copy unset) | rerun `scripts/set-charge-limit.sh` (writes user 0 and the Guest in order); check both users' keys: `adaptive_charging_enabled` = 0 and `charge_optimization_mode` = 1 for `--user 0` and `--user <guest_id>` |
+| charges to 100% sometimes | calibration cycle (~every 10th / ~1–2 weeks even with the limit on), battery below 80 charging up, charging while powered off (the limit applies with the OS booted), or the Guest copy of the keys was unset | if it crossed 80 with the Guest foreground, rerun `scripts/set-charge-limit.sh` and check both users' keys; if both are set, leave keys as-is; re-check once below 80 / OS booted; it will not self-discharge to 80% on AC |
 | SSH fails after phone reboot | owner not unlocked, Guest not started, Terminal not open | unlock owner, switch to Guest, open Terminal, `verify.sh` |
 | `pkill -f` killed own shell | pattern matched caller | kill by pid only |
 | tmux gone after VM restart | expected | `tmux new -As dev` |
@@ -768,7 +796,8 @@ library.
 - Never use single quotes in `send-line.py` payloads; never `adb push` into
   the VM.
 - Never install Docker before `DOCKER_KERNEL_OK`.
-- Never reverse the charge-limit key order.
+- Never reverse the charge-limit key order (for any user), and always set both
+  user 0 and the Guest with `scripts/set-charge-limit.sh`.
 - Never use `ssh.socket` overrides or `pkill -f`.
 - Never root, unlock the bootloader, or flash custom images/kernels.
 - Never commit keys, serials, tokens, screenshots or `.env` files.

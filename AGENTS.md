@@ -36,8 +36,11 @@ in [`docs/runbook.md`](docs/runbook.md). This file is the end-to-end checklist.
 8. **Do not install Docker until `vm-diagnose-docker.sh` ends in
    `DOCKER_KERNEL_OK`.** If prerequisites are missing, Docker cannot run on
    this kernel; stop and report (a custom guest kernel is unverified on Pixel 6).
-9. **Charge-limit key order is fixed:** `adaptive_charging_enabled 0` first,
-   then `charge_optimization_mode 1`. Never reverse it (see Phase 7).
+9. **Charge-limit key order is fixed, per user:** for each user, write
+   `adaptive_charging_enabled 0` first, then `charge_optimization_mode 1`.
+   Never reverse it (see Phase 7). The keys are per-user and charging follows
+   the foreground user's copy, so user 0 and the Guest profile each need their
+   own ordered pair.
 10. **Never kill processes by pattern** inside the VM (`pkill -f ...`): the
     pattern can match your own shell or script. Kill by pid.
 11. **Do not create an `ssh.socket` override** in the VM; sshd runs as a
@@ -414,36 +417,70 @@ answers without permission errors.
 On the host:
 
 ```bash
-bash scripts/set-charge-limit.sh            # targets user 0 (the owner) by default
+bash scripts/set-charge-limit.sh            # user 0 (owner) AND the Guest profile (if present)
 ```
 
-The script writes, **in this order**, `settings put --user 0 secure
-adaptive_charging_enabled 0` and then `settings put --user 0 secure
-charge_optimization_mode 1` (`1` = "Limit to 80%"). Why the order: Adaptive
-Charging and the 80% limit are two controllers for the same charge profile, and
-while Adaptive Charging is enabled the limit does not take effect. There is no
-`cmd battery` command for this, and arbitrary percentages would need root,
-which a stock phone does not have.
+The limit is two `Settings.Secure` keys, and they are **per-user**. Charging is
+governed by the **foreground user's** copy — on this server that is normally the
+Guest profile — so the script writes the ordered pair for user 0 and then the
+same ordered pair for the Guest user. The guest id is discovered the same way
+as `scripts/setup-guest.sh`/`scripts/verify.sh` (`cmd user list -v`,
+`dumpsys user`, `pm list users`; `GUEST_ID=<n>` in the environment overrides
+it). If no Guest profile exists yet, the script sets user 0 only. For **each**
+target user, **in this order**:
 
-It reads both keys back (must be `0` and `1`) and prints the filtered
-`dumpsys battery` lines. On AC the steady state with the limit active is
-`level` near 80, `status: 4` (not charging), `Charging state: 4`,
-`Charging policy: 2`. If the battery is below 80 it will simply charge up to 80
-first — give it time before judging. Roughly every 10th cycle does a full 100%
-calibration charge by design. Charging while the phone is **powered off**
-bypasses the limit and can reach 100%; the limit applies once the OS is booted,
-and a 100% battery will not self-discharge back to 80% on AC.
+```bash
+settings put --user <id> secure adaptive_charging_enabled 0          # FIRST
+settings put --user <id> secure charge_optimization_mode 1           # SECOND (1 = Limit to 80%)
+```
 
-Exit criteria: both keys read back `0` and `1`, and the battery print shows the
-limit policy (or is charging toward 80 with the settings confirmed).
+Why the order: Adaptive Charging and the 80% limit are two controllers for the
+same charge profile, and while Adaptive Charging is enabled the limit does not
+take effect. There is no `cmd battery` command for this, and arbitrary
+percentages would need root, which a stock phone does not have.
 
-Owner-scoped vs guest-scoped state: the owner profile (user 0) holds the 80%
-charge-limit keys and USB debugging — these survive a guest wipe/recreate. The
-Guest profile holds Terminal enablement and app settings (memory, Keep awake,
-saved ports); the whole VM disk (`~/.ssh/authorized_keys`,
+Why both users (observed 2026-12-26, Guest foreground): user 0 already had
+`adaptive_charging_enabled=0` / `charge_optimization_mode=1`, yet the battery
+charged 90 → 92% (`status 2`, `Charging policy 1`) because the Guest's own copy
+still had `charge_optimization_mode=0` and Adaptive Charging unset. Writing
+`settings put --user <guest_id> secure adaptive_charging_enabled 0` then
+`settings put --user <guest_id> secure charge_optimization_mode 1` flipped
+`dumpsys battery` to `Charging policy 2`, `Charging state 4`, `status 4` within
+~10s and it held. A user-0-only copy leaves the phone charging past 80% while
+the Guest is foreground.
+
+The script reads both keys back **per user** (must be `0` and `1`), prints a
+PASS line per user, and prints the filtered `dumpsys battery` lines. On AC the
+steady state with the limit active is `level` near 80, `status: 4` (not
+charging), `Charging state: 4`, `Charging policy: 2`. If the battery is below 80
+it will simply charge up to 80 first — give it time before judging; if it is
+already above 80 when the keys are applied it holds there and does not discharge
+down to 80 on AC (expected). Roughly every 10th cycle (about every 1–2 weeks)
+does a full 100% calibration charge by design, even with the limit on. Charging
+while the phone is **powered off** bypasses the limit and can reach 100%; the
+limit applies once the OS is booted, and a 100% battery will not self-discharge
+back to 80% on AC.
+
+`--user <n>` remains available as an explicit override: it targets that single
+user only.
+
+Exit criteria: both keys read back `0` and `1` for **each** target user (user 0
+and the Guest), each user prints PASS, and the battery print shows the limit
+policy (or is charging toward 80 with the settings confirmed).
+
+Owner-only vs per-user state: Developer Options / USB debugging exist only on
+the owner profile (user 0) and survive a guest wipe/recreate. The 80% charge-limit
+keys are **per-user**: there is an owner copy on user 0 and a guest copy on the
+Guest profile, and the guest copy is the operative one while the Guest is
+foreground. The owner copy survives a guest wipe/recreate, but a recreated Guest
+is a new user with no keys of its own — re-run `scripts/set-charge-limit.sh`
+after recreating a Guest (it re-applies both copies in the required order). The
+Guest profile also holds Terminal enablement and app settings (memory, Keep
+awake, saved ports); the whole VM disk (`~/.ssh/authorized_keys`,
 `/etc/ssh/sshd_config.d/*.conf` drop-ins, apt packages, Docker images) is guest
 storage and is lost if the Guest is removed/recreated — so removing a guest
-loses the server but not the charge limit.
+loses the server and the guest copy of the charge keys, but not the owner's
+copy.
 
 ## Phase 8 — Persistence check and final verification
 
@@ -465,9 +502,10 @@ loses the server but not the charge limit.
    ```
 
    Must end with `verify: ALL CHECKS PASSED`. It checks the device, the Guest
-   profile and Terminal enablement, the charge-limit keys, prints the battery
-   summary, sets up `adb forward tcp:8022 tcp:8022`, and runs over SSH:
-   `id; tmux -V; docker --version; docker run --rm hello-world | head -2`.
+   profile and Terminal enablement, both user 0's and the Guest's copies of
+   the charge-limit keys, prints
+   the battery summary, sets up `adb forward tcp:8022 tcp:8022`, and runs over
+   SSH: `id; tmux -V; docker --version; docker run --rm hello-world | head -2`.
    Overrides: `SSH_KEY=...`, `SSH_PORT=...`, `GUEST_ID=...`.
 3. **Optional full power-cycle test** (owner): power the phone off, plug it in
    (press power to boot), unlock the **owner** profile first (file-based
@@ -484,7 +522,7 @@ Run these from the repo root and paste the tail of each into your report:
 ```bash
 bash scripts/host-check.sh          # device, users, battery
 bash scripts/setup-guest.sh         # idempotent: last line GUEST_ID=<guest_id>
-bash scripts/set-charge-limit.sh    # keys read back 0 and 1, battery summary
+bash scripts/set-charge-limit.sh    # keys read back 0 and 1 for user 0 and the Guest, battery summary
 bash scripts/verify.sh              # end in: verify: ALL CHECKS PASSED
 ```
 
@@ -497,6 +535,7 @@ PASS  Guest profile present: user <guest_id>
 PASS  terminal package installed=true enabled=1 for user <guest_id>
 PASS  terminal package listed by pm list packages --user <guest_id> -e
 PASS  charge limit set on user 0 (adaptive_charging_enabled=0, charge_optimization_mode=1)
+PASS  charge limit set on guest user <guest_id> (adaptive_charging_enabled=0, charge_optimization_mode=1)
 PASS  dumpsys battery responded
       level: 80
       status: 4
@@ -511,7 +550,9 @@ PASS  hello-world ran
 verify: ALL CHECKS PASSED
 ```
 
-(The battery lines are informational; level/status vary while charging.)
+(The battery lines are informational; level/status vary while charging.
+Both `verify.sh` and `set-charge-limit.sh` read back user 0's and the
+Guest's keys.)
 
 Report to the owner: guest id, whether diagnostics passed, Docker and tmux
 versions, charge-limit key values, and the `verify.sh` result. Do not include
@@ -550,8 +591,8 @@ the device serial or any key material.
 | dockerd logs `Failed to ... nftables` errors | dockerd probing the nft backend | harmless with iptables-legacy active; confirm `sudo iptables --version` says legacy and `hello-world` works |
 | `docker: permission denied while trying to connect to the Docker daemon socket` | shell predates `usermod -aG docker droid` | open a new SSH session (or `newgrp docker`) |
 | `Cannot connect to the Docker daemon` | docker.service not running | `sudo systemctl enable --now docker`, `systemctl status --no-pager docker`, `journalctl -u docker -n 50 --no-pager` |
-| charge limit did not stick | keys written in reverse order or to the wrong user | re-run `scripts/set-charge-limit.sh`; `settings get --user 0 secure charge_optimization_mode` = 1 and `adaptive_charging_enabled` = 0 |
-| battery charged to 100% despite the limit | calibration charge (~every 10th cycle), it was below 80 and charging up, or it charged while the phone was powered off (the limit applies with the OS booted) | leave the keys as-is; it will not self-discharge to 80% on AC — re-check once below 80 / OS booted, and confirm keys with `set-charge-limit.sh` |
+| charge limit did not stick (e.g. battery charging past 80–90% while the Guest is foreground) | keys written in reverse order, or only one user's copy set — user 0 set but the Guest's own copy missing | re-run `scripts/set-charge-limit.sh` (writes user 0 **and** the Guest, in order); check BOTH users: `settings get --user 0 secure charge_optimization_mode` and `settings get --user <guest_id> secure charge_optimization_mode` = 1, with `adaptive_charging_enabled` = 0 for each |
+| battery charged to 100% despite the limit | calibration charge (~every 10th cycle / ~1–2 weeks, even with the limit on), it was below 80 and charging up, the Guest copy of the keys was missing, or it charged while the phone was powered off (the limit applies with the OS booted) | if it crossed 80 with the Guest foreground, re-run `set-charge-limit.sh` and check both users' keys; otherwise leave the keys as-is; it will not self-discharge to 80% on AC — re-check once below 80 / OS booted, and confirm both users' keys with `set-charge-limit.sh` |
 | after phone reboot, SSH fails | VM not started yet | unlock owner first (FBE), switch to Guest, open Terminal, rerun `verify.sh` |
 | `pkill -f` killed your own session/script | pattern matched the caller | kill by pid only (`ss -ltnp` / `pgrep -x sshd` then `kill <pid>`) |
 | tmux sessions gone after VM restart | expected: tmux dies with the VM | `tmux new -As dev`; use `tmux ls` to list |
@@ -569,6 +610,7 @@ the device serial or any key material.
 - Do not use single quotes in `send-line.py` payloads.
 - Do not try to `adb push` into the VM.
 - Do not install Docker before `DOCKER_KERNEL_OK`.
-- Do not reverse the charge-limit key order.
+- Do not reverse the charge-limit key order (per user), and do not set only
+  user 0 while the Guest is foreground — use `scripts/set-charge-limit.sh`.
 - Do not use `ssh.socket` overrides or `pkill -f`.
 - Do not root, unlock the bootloader, or install custom ROMs/kernels.

@@ -96,7 +96,7 @@ Everything below was confirmed end-to-end on a real, stock, unrooted Pixel 6
 | SSH | sshd on `0.0.0.0:8022` and `[::]:8022`; host side: Terminal Port control 8022 + `adb forward tcp:8022 tcp:8022`; `ssh -p 8022 -i ~/.ssh/id_ed25519_pixel droid@127.0.0.1` |
 | Kernel vs Docker | every required `CONFIG_*` present as `=y`; `unshare` pid/mnt/net/uts and veth create/delete pass |
 | Docker | Docker CE 29.10.2 from the official apt repo (iptables-legacy backend); `docker run --rm hello-world` pulls arm64 and prints "Hello from Docker!" |
-| Charge limit | `adaptive_charging_enabled=0` then `charge_optimization_mode=1`; holds at 80% on AC (`status 4`, `Charging state 4`, `Charging policy 2`); ~every 10th cycle does a full calibration charge |
+| Charge limit | per-user copies on both user 0 (owner) and the Guest profile; for each user `adaptive_charging_enabled=0` then `charge_optimization_mode=1` (the foreground user's copy governs charging). Holds at 80% on AC (`status 4`, `Charging state 4`, `Charging policy 2`); ~every 10th cycle does a full calibration charge |
 | Persistence | VM disk persists; sshd (enabled, Port 8022) and docker (enabled) autostart with the VM (verified via force-stop/relaunch); tmux sessions do not survive a VM stop; containers autostart only with `--restart unless-stopped` |
 | Networking | VM is NAT-tethered behind Android: private `10.x` address, changes each boot, not reachable from the LAN. The access path is USB `adb forward`; Tailscale in the VM is the documented remote/LAN option (not set up in the verified baseline) |
 
@@ -128,7 +128,7 @@ pixel-vps/
     ├── host-check.sh          read-only preflight: device, users, battery
     ├── setup-guest.sh         create/reuse Guest profile, enable Terminal
     ├── send-line.py           type one line into the Terminal app via adb
-    ├── set-charge-limit.sh    native 80% charge limit on user 0
+    ├── set-charge-limit.sh    native 80% charge limit on user 0 and the Guest
     ├── verify.sh              end-to-end re-verification
     ├── vm-bootstrap.sh        [in VM] tmux, openssh, sshd on 8022, pubkey
     ├── vm-diagnose-docker.sh  [in VM] kernel capability probe for Docker

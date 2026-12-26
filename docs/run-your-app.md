@@ -370,7 +370,7 @@ another app's container or volume.
 - Never expose a port beyond the USB `adb forward` + Port control path without the owner's explicit decision (no LAN/Tailscale changes on your own).
 - No `--privileged`, no mounting `/var/run/docker.sock` into a container unless the owner explicitly asks.
 - Never `pkill -f` / `killall` inside the VM — it can match your own SSH command. Find the pid (`ss -ltnp`, `docker top`) and kill that pid.
-- The 80% charge limit is owner-scoped and already set: do not touch `settings put`, `set-charge-limit.sh`, or battery state. Phone stays plugged in; screen and Keep awake are the owner's Terminal settings.
+- The 80% charge limit is per-user and already set: `scripts/set-charge-limit.sh` writes `adaptive_charging_enabled=0` then `charge_optimization_mode=1` for **both** user 0 (owner) and the Guest profile, and the foreground/Guest user's copy is the operative one. Do not touch `settings put`, `set-charge-limit.sh`, or battery state. Phone stays plugged in; screen and Keep awake are the owner's Terminal settings.
 - Do not modify `scripts/`, `AGENTS.md`, `docs/runbook.md`, or other apps' containers/volumes. Do not commit or push unless the owner asks.
 
 ## 11. Worked proof (2026-12-26)

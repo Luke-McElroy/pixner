@@ -131,13 +131,23 @@ if [[ -n "${GUEST_ID}" ]]; then
     "${enabled_pkgs}" "^package:${TERMINAL_PKG}\$"
 fi
 
-# --- 3. charge limit on user 0 --------------------------------------------
+# --- 3. charge limit on user 0 and the Guest profile (if present) ---------
 adaptive="$(adb_shell settings get --user 0 secure adaptive_charging_enabled 2>/dev/null || true)"
 mode="$(adb_shell settings get --user 0 secure charge_optimization_mode 2>/dev/null || true)"
 if [[ "${mode}" == "1" && "${adaptive}" == "0" ]]; then
   pass "charge limit set on user 0 (adaptive_charging_enabled=0, charge_optimization_mode=1)"
 else
   fail "charge limit not set on user 0 (adaptive_charging_enabled=${adaptive}, charge_optimization_mode=${mode}); run scripts/set-charge-limit.sh"
+fi
+
+if [[ -n "${GUEST_ID}" ]]; then
+  guest_adaptive="$(adb_shell settings get --user "${GUEST_ID}" secure adaptive_charging_enabled 2>/dev/null || true)"
+  guest_mode="$(adb_shell settings get --user "${GUEST_ID}" secure charge_optimization_mode 2>/dev/null || true)"
+  if [[ "${guest_mode}" == "1" && "${guest_adaptive}" == "0" ]]; then
+    pass "charge limit set on guest user ${GUEST_ID} (adaptive_charging_enabled=0, charge_optimization_mode=1)"
+  else
+    fail "charge limit not set on guest user ${GUEST_ID} (adaptive_charging_enabled=${guest_adaptive}, charge_optimization_mode=${guest_mode}); run scripts/set-charge-limit.sh"
+  fi
 fi
 
 # --- 4. battery summary (informational, but must parse) -------------------
