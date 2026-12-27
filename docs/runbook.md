@@ -707,6 +707,14 @@ A real cold boot (verified sequence):
 4. Open **Terminal**; the VM boots, and sshd + Docker autostart.
 5. On the host, redo the forward if needed (`verify.sh` does it) and SSH in.
 
+**Real-API baseline note (2026-12-26–27).** A live deployment of a real API
+container with its own volume, env file and load test — and 41 h of idle
+soak — is recorded in [`run-your-app.md`](run-your-app.md) §11, "Real API run
+(2026-12-26–27)"; use that as the evidence for what a real workload looks like
+on this baseline. It also confirms the per-user charge-limit fix held: the
+battery settled at 80% with `Charging policy 2`. The ~10th-cycle full
+calibration-charge caveat above is unchanged.
+
 ---
 
 ## 12. Networking and remote access

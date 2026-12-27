@@ -343,6 +343,9 @@ the new version has survived a restart test.
 vm 'docker image prune -f; docker builder prune -f; docker system df'
 ```
 
+A large reclaimable build cache (e.g. ~2.3 GB) is harmless to leave while disk
+headroom remains; pruning is optional, not required for a healthy deploy.
+
 Never run `docker volume prune`, `docker system prune -a --volumes`,
 `docker compose down -v`, or anything that stops/removes `pixel-hello` or
 another app's container or volume.
@@ -354,6 +357,13 @@ another app's container or volume.
 | `permission denied ... docker.sock` | SSH session started before `droid` was added to `docker` group | open a new SSH session (or `newgrp docker`); do not `sudo docker` as a habit |
 | `Cannot connect to the Docker daemon` | `docker.service` not running | `vm 'sudo systemctl enable --now docker; systemctl status --no-pager docker'`; check `journalctl -u docker -n 50 --no-pager` |
 | `exec /...: exec format error` | base image is amd64-only | use an image with a `linux/arm64` manifest (`docker buildx imagetools inspect <base-image>`), rebuild |
+| `exec format error` from a Go binary you built `CGO_ENABLED=0` for arm64 | purego / glibc-dynamic binaries: the binary is arm64 but its shipped `.so` (or the purego path) links against glibc, and Alpine/musl has none | pick base by **linkage**, not language: check the `.so`/binary's glibc version (`strings`/`readelf -V`) and use a glibc base such as `bookworm` — observed with a Turso arm64 `.so` needing glibc 2.36 against a ≥2.35 requirement. `CGO_ENABLED=0` removes libc *links* from the Go binary, not from libraries it dlopens |
+| Rare single-request stalls (3.9–10.4 s) clustered at rate transitions, coinciding with ~30 s sync/pull completion; throughput unaffected | **suspected (unproven)**: lock/wait between the sync goroutine's long-poll Pull and reads on the shared handle. DNS, TCP and VM-wide stalls were ruled out by measurement | next step is timing instrumentation on the API side (timestamps around handle acquisition, sync start/end, request read), not base-image or network changes; do not state the cause as fact until then |
+| `._*` AppleDouble files / stray metadata in tar-over-SSH uploads from macOS | macOS `tar`/`rsync` can carry `._*` resource-fork siblings | strip `._*` on the VM after transfer and verify `sha256sum` for Dockerfile-critical files (binary, `.so`, `.env`) before building |
+| tmux pane blank while a test runs | monitor scripts that write only to files look hung | tee progress to the pane as well (files unchanged) and/or open a separate read-only watch pane; **viewing must never affect the run** |
+| Host shell reports timeout / kills your poll after ~600 s | Mac-side command timeout; only the polling command dies | keep long tests VM-resident in `tmux`; poll with short, separate commands; the VM run is unaffected |
+| Harness shows a counter stuck at 0 while the operation actually succeeds | cosmetic counter bug (retry path works) | trust logs/evidence over the one counter; sanity-check clocks |
+| Timestamps in harness output read 1970 | epoch-derived bucket wall clock vs relative offset | trust relative offsets as authoritative; check the clock source before blaming the API |
 | `port is already allocated` / bind error | `<vm_port>` already used (8022 sshd, 8023 pixel-hello) | pick another port ≥1024; check `vm 'ss -tln; docker ps'` |
 | Container restarts, `OOMKilled true` | VM has ~4 GB RAM; build/deps or app too hungry | check `vm 'docker inspect -f "{{.State.OOMKilled}}" <app>'` and `vm 'sudo journalctl -k -n 30 --no-pager'`; lower app memory, build one at a time, trim image, free space (`docker system df`) |
 | `no space left on device` | VM disk filled by images/build cache | `vm 'df -h /; docker system df'`; `docker builder prune -f`, `docker image prune -f`; never prune volumes |
@@ -382,3 +392,57 @@ arm64; a throwaway nginx container was started on VM port 8024, answered a
 `curl` from inside the VM, and was then removed — `pixel-hello` untouched. The
 doc above generalises exactly those steps; treat this as evidence that the
 path works, not as a script to replay.
+
+### Real API run (2026-12-26–27)
+
+A second, larger exercise: a real Go API deployed on the same baseline (host
+observed `scryer-api-pixel` up 41h, healthy, on VM 8024; `pixel-hello` untouched).
+Treat these as observed behaviour of this phone, not as guarantees for your app.
+
+**What ran**
+
+| Piece | Setup |
+|---|---|
+| API container | Go API, `scryer-api-pixel` (199 MB image built **natively arm64**), `--restart unless-stopped`, read-only rootfs, log rotation 10 MB × 3, VM 8024 → 8080 |
+| Data | named volume with a TursoDB embedded replica (19 MB on disk); `.env` mode 600, read-only token, never printed |
+| Load generator | ephemeral `python:3.12-alpine` container per phase, joined to the API's Docker network; stdlib-only open-loop client (keepalive, 35 s timeout, absolute slot schedule, no backfill) |
+| Monitors | tmux, writing JSONL every 30 s (health) / 60 s (stats + `df`); Mac-side read-only battery/thermal snapshots at phase boundaries only |
+
+**Turso gate on hardware.** First boot pulled 182 KB from the Turso cloud
+(Sydney): `pull_failures 0`, file-backed replica healthy on VM storage. The
+expected arm64 `statfs` problem did not materialise. All 5 regions served;
+an invalid region returned `400`.
+
+**Load results**
+
+| Phase | Result |
+|---|---|
+| Calibration 10 rps × 30 s × 3 | 300/300 slots each; adb path +10 ms p50 vs in-VM |
+| Rehearsal 5 rps | 4,563/4,563 slots, p95 22 ms |
+| Capacity, hot mix up to 100 rps | all clean; at 100 rps p95 11 ms, CPU ~34% |
+| Worst mix 25 rps | p95 ≤ 40 ms |
+| 2h endurance | 8,604/8,604 slots (100%), 0 errors / timeouts / dropped slots; memory 11 → 17.8 MiB; VM load ≤ 0.75; disk 9% → 10% |
+| Totals (~4.5 h) | ~49,500 requests, 0 HTTP errors, 0 timeouts, 0 dropped slots, 0 API restarts, no OOM; battery 25.1–26.2 °C, thermal status 0 |
+
+**Idle soak.** 41h up, syncing ~every 30 s. Exactly one transient pull failure
+(connection EOF), self-recovered on the next cycle; checkpoint failures 0.
+`healthz` `stale:true` referred to the age of the latest *origin* data while
+`last_successful_pull` stayed recent — check both fields and do not conflate
+them: a stale-data flag is not a broken sync.
+
+**Interpretation — and its limits**
+
+- 100 rps is far from the ceiling. A knee around 250–300 rps is an **untested
+  extrapolation**; do not quote it as measured.
+- `adb` adds a fixed ~10–20 ms to the host-side path.
+- Thermals were a non-event **because load was bursty by design**; a flat
+  100 rps for 24h would be a different thermal test.
+- Flat memory suggests no leak, but only a week-scale run with growing data
+  proves it.
+- Dataset caveat: the replica held only ~2 days of data (~16 rows/region-horizon,
+  ~3 KB worst-case responses). Query shape was exercised; byte volume was **not**.
+
+**Harness not committed.** The load-test harness and its artifacts were
+intentionally left on the VM (`~/<api>/loadtest/`) and in the host session's
+temp dir. Preserving them in a repo is a separate deliberate decision; do not
+import them as part of a doc or app change.
