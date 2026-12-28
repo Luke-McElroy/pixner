@@ -55,6 +55,16 @@ __pycache__/
 venv/
 
 # ---------------------------------------------------------------------------
+# pixel-vps local state (defensive: the real state lives outside the repo in
+# ~/.local/state/pixel-vps/ via PIXEL_VPS_STATE_DIR, and holds no secrets)
+# ---------------------------------------------------------------------------
+.local-state/
+state.json
+runs/
+doctor-*.txt
+ui-failures/
+
+# ---------------------------------------------------------------------------
 # OS / editor noise
 # ---------------------------------------------------------------------------
 .DS_Store

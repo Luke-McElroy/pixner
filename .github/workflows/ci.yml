@@ -1,0 +1,77 @@
+name: CI
+
+on:
+  push:
+  pull_request:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  checks:
+    name: lint, tests, and secret scan
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      pull-requests: read
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0 # full history so the secret scan sees every commit
+          persist-credentials: false
+
+      - name: Shell syntax (bash -n)
+        run: |
+          shopt -s nullglob
+          scripts=(scripts/*.sh)
+          if [ ${#scripts[@]} -eq 0 ]; then
+            echo "No shell scripts found; skipping."
+            exit 0
+          fi
+          for script in "${scripts[@]}"; do
+            echo "bash -n ${script}"
+            bash -n "${script}"
+          done
+
+      - name: Install shellcheck
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends shellcheck
+
+      - name: ShellCheck
+        run: |
+          shopt -s nullglob
+          scripts=(scripts/*.sh)
+          if [ ${#scripts[@]} -eq 0 ]; then
+            echo "No shell scripts found; skipping."
+            exit 0
+          fi
+          shellcheck --version
+          shellcheck "${scripts[@]}"
+
+      - name: Python syntax (py_compile)
+        run: |
+          shopt -s nullglob
+          files=(scripts/*.py)
+          if [ ${#files[@]} -eq 0 ]; then
+            echo "No Python scripts found; skipping."
+            exit 0
+          fi
+          python3 --version
+          python3 -m py_compile "${files[@]}"
+
+      - name: Device-free tests
+        run: python3 -m unittest discover -s tests -v
+
+      - name: Secret scan (gitleaks)
+        uses: gitleaks/gitleaks-action@v2
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          # GITLEAKS_LICENSE is only needed for organization-owned repos;
+          # personal repos use the action without it.

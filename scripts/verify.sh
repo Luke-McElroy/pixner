@@ -7,11 +7,17 @@
 #   * (re)creates the adb forward tcp:8022 -> tcp:8022
 #   * SSH may add 127.0.0.1 to ~/.ssh/known_hosts (StrictHostKeyChecking=accept-new)
 #   * `docker run --rm hello-world` pulls and removes a tiny container in the VM
+#     (skipped/substituted with a local image under PIXEL_VPS_OFFLINE=1)
+#
+# Device serials are never printed: only counts/states and redacted messages.
 #
 # Env overrides:
-#   SSH_KEY   private key for droid@127.0.0.1        (default: ~/.ssh/id_ed25519_pixel)
-#   SSH_PORT  host-side forwarded port               (default: 8022)
-#   GUEST_ID  guest user id if already known         (default: auto-detect)
+#   SSH_KEY            private key for droid@127.0.0.1   (default: ~/.ssh/id_ed25519_pixel)
+#   SSH_PORT           host-side forwarded port          (default: 8022)
+#   GUEST_ID           guest user id if already known    (default: auto-detect)
+#                      — when set it is validated: must exist and be a GUEST-type user
+#   PIXEL_VPS_OFFLINE  1 = skip the hello-world network pull (uses the local
+#                      image if present, otherwise prints a SKIP line)
 set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -22,6 +28,8 @@ TERMINAL_PKG="com.android.virtualization.terminal"
 SSH_PORT="${SSH_PORT:-8022}"
 SSH_KEY="${SSH_KEY:-${HOME}/.ssh/id_ed25519_pixel}"
 GUEST_ID="${GUEST_ID:-}"
+PIXEL_VPS_OFFLINE="${PIXEL_VPS_OFFLINE:-0}"
+SSH_READY_BUDGET_SECONDS=60
 
 PASS=0
 FAIL=0
@@ -29,6 +37,8 @@ FAIL=0
 pass() { PASS=$((PASS + 1)); printf 'PASS  %s\n' "$*"; }
 fail() { FAIL=$((FAIL + 1)); printf 'FAIL  %s\n' "$*"; }
 info() { printf '      %s\n' "$*"; }
+note() { printf 'INFO  %s\n' "$*"; }
+skip() { printf 'SKIP  %s\n' "$*"; }
 
 finish() {
   printf '\nverify summary: %d passed, %d failed\n' "${PASS}" "${FAIL}"
@@ -58,17 +68,19 @@ pass "adb: ${ADB_BIN}"
 
 adb_shell() { "${ADB_BIN}" shell "$@" | tr -d '\r'; }
 
-devices_raw="$("${ADB_BIN}" devices -l 2>&1 || true)"
-device_lines="$(printf '%s\n' "${devices_raw}" | awk 'NR > 1 && NF > 0')"
-device_count="$(printf '%s\n' "${device_lines}" | awk 'NF > 0' | wc -l | tr -d ' ')"
+# `adb devices` without -l: only the state column is used; the serial column
+# is never printed.
+devices_raw="$("${ADB_BIN}" devices 2>/dev/null || true)"
+device_states="$(printf '%s\n' "${devices_raw}" | awk 'NR > 1 && NF > 0 && $1 !~ /^\*/ { print $2 }' | awk 'NF > 0')"
+device_count="$(printf '%s\n' "${device_states}" | awk 'NF > 0' | wc -l | tr -d ' ')"
 if [[ "${device_count}" -ne 1 ]]; then
   fail "expected exactly one adb device, found ${device_count} (plug in the phone, accept the RSA prompt, unplug extras)"
-  while IFS= read -r line; do
-    [[ -n "${line}" ]] && info "${line}"
-  done <<< "${device_lines}"
+  if [[ "${device_count}" -gt 0 ]]; then
+    info "attached transport states (serials redacted): $(printf '%s\n' "${device_states}" | awk 'NF > 0' | sort | uniq -c | awk '{printf "%sx%s ", $1, $2}')"
+  fi
   finish
 fi
-device_state="$(printf '%s\n' "${device_lines}" | awk '{print $2}')"
+device_state="$(printf '%s\n' "${device_states}" | awk 'NF > 0 { print; exit }')"
 if [[ "${device_state}" != "device" ]]; then
   fail "device state is '${device_state}' (unauthorized? unlock the phone and accept the RSA prompt)"
   finish
@@ -76,24 +88,65 @@ fi
 pass "one device attached, state=device"
 
 # --- 2. Guest profile + Terminal enabled for it ---------------------------
-# find_guest_id is kept in sync with scripts/setup-guest.sh: it reads
+# find_guest_ids is kept in sync with scripts/setup-guest.sh: it reads
 # `UserInfo{<id>:<name>:<flags> ...}` records from cmd user list -v /
 # dumpsys user / pm list users and treats a record as GUEST when the literal
 # token GUEST appears (flags/type, e.g. type=full.GUEST) or the name is
 # "Guest".
-find_guest_id() {
-  local listing="$1" line id name
+find_guest_ids() {
+  local listing="$1" line id name ids=""
   while IFS= read -r line; do
     [[ "${line}" == *"UserInfo{"* ]] || continue
     id="$(printf '%s\n' "${line}" | sed -n 's/.*UserInfo{\([0-9][0-9]*\):.*/\1/p')"
     [[ -n "${id}" ]] || continue
     name="$(printf '%s\n' "${line}" | sed -n 's/.*UserInfo{[0-9][0-9]*:\([^:}]*\).*/\1/p')"
     if [[ "${line}" == *GUEST* ]] || printf '%s' "${name}" | grep -qiE '^guest([[:space:]]|$)'; then
-      printf '%s\n' "${id}"
-      return 0
+      if ! printf '%s\n' "${ids}" | grep -qx "${id}"; then
+        if [[ -n "${ids}" ]]; then
+          ids="${ids}"$'\n'"${id}"
+        else
+          ids="${id}"
+        fi
+      fi
     fi
   done <<< "${listing}"
-  return 1
+  if [[ -n "${ids}" ]]; then
+    printf '%s\n' "${ids}" | sort -n
+  fi
+}
+
+# user_block <listing> <id> — lines of the record(s) for one user id.
+user_block() {
+  local listing="$1" id="$2"
+  printf '%s\n' "${listing}" | awk -v uid="${id}" '
+    index($0, "UserInfo{" uid ":") > 0 {
+      match($0, /^[[:space:]]*/); base = RLENGTH
+      inside = 1
+      print
+      next
+    }
+    inside {
+      if ($0 ~ /^[[:space:]]*$/) { inside = 0; next }
+      match($0, /^[[:space:]]*/); ind = RLENGTH
+      if (ind <= base || index($0, "UserInfo{") > 0) { inside = 0; next }
+      print
+    }
+  '
+}
+
+# is_guest_id <listing> <id> — the id must exist as a UserInfo record AND its
+# record(s) must look GUEST-type (GUEST token in flags/type or name "Guest").
+is_guest_id() {
+  local listing="$1" id="$2" block line name
+  [[ "${id}" =~ ^[0-9]+$ ]] || return 1
+  block="$(user_block "${listing}" "${id}")"
+  [[ -n "${block}" ]] || return 1
+  if printf '%s\n' "${block}" | grep -q 'GUEST'; then
+    return 0
+  fi
+  line="$(printf '%s\n' "${block}" | grep -m 1 "UserInfo{${id}:" || true)"
+  name="$(printf '%s\n' "${line}" | sed -n 's/.*UserInfo{[0-9][0-9]*:\([^:}]*\).*/\1/p')"
+  printf '%s' "${name}" | grep -qiE '^guest([[:space:]]|$)'
 }
 
 list_verbose="$(adb_shell cmd user list -v 2>/dev/null || true)"
@@ -101,18 +154,38 @@ list_dump="$(adb_shell dumpsys user 2>/dev/null || true)"
 list_pm="$(adb_shell pm list users 2>/dev/null || true)"
 combined="${list_verbose}"$'\n'"${list_dump}"$'\n'"${list_pm}"
 
-if [[ -z "${GUEST_ID}" ]]; then
-  GUEST_ID="$(find_guest_id "${combined}" || true)"
-fi
-
+guest_id_valid=0
 if [[ -n "${GUEST_ID}" ]]; then
-  pass "Guest profile present: user ${GUEST_ID}"
+  if is_guest_id "${combined}" "${GUEST_ID}"; then
+    pass "Guest profile present: user ${GUEST_ID} (GUEST_ID override validated as a GUEST-type user)"
+    guest_id_valid=1
+  else
+    fail "GUEST_ID=${GUEST_ID} override is not a valid GUEST-type user on this device (missing, not a guest, or user listings unreadable) — refusing to trust it"
+    info "unset GUEST_ID to auto-detect, or run scripts/setup-guest.sh to get the real GUEST_ID=<n>"
+    GUEST_ID=""
+  fi
 else
-  fail "no GUEST-type user found — run scripts/setup-guest.sh from the owner profile"
+  guest_ids="$(find_guest_ids "${combined}" || true)"
+  guest_count=0
+  if [[ -n "${guest_ids}" ]]; then
+    guest_count="$(printf '%s\n' "${guest_ids}" | awk 'NF > 0' | wc -l | tr -d ' ')"
+  fi
+  if [[ "${guest_count}" -eq 1 ]]; then
+    GUEST_ID="${guest_ids}"
+    guest_id_valid=1
+    pass "Guest profile present: user ${GUEST_ID}"
+  elif [[ "${guest_count}" -gt 1 ]]; then
+    GUEST_ID=""
+    fail "multiple GUEST-type users found (${guest_count}) — ambiguous; pass GUEST_ID=<n> explicitly (ids: $(printf '%s' "${guest_ids}" | tr '\n' ' ' | sed 's/ $//'))"
+  else
+    GUEST_ID=""
+    fail "no GUEST-type user found — run scripts/setup-guest.sh from the owner profile"
+  fi
 fi
 
-if [[ -n "${GUEST_ID}" ]]; then
-  pkg_dump="$(adb_shell dumpsys package "${TERMINAL_PKG}" 2>/dev/null || true)"
+pkg_dump="$(adb_shell dumpsys package "${TERMINAL_PKG}" 2>/dev/null || true)"
+
+if [[ -n "${GUEST_ID}" && "${guest_id_valid}" -eq 1 ]]; then
   user_state="$(printf '%s\n' "${pkg_dump}" | awk -v uid="${GUEST_ID}" '
     $0 ~ "^[[:space:]]*User " uid ":" { inside = 1; print; next }
     inside && $0 ~ "^[[:space:]]*User [0-9]+:" { inside = 0 }
@@ -131,6 +204,14 @@ if [[ -n "${GUEST_ID}" ]]; then
     "${enabled_pkgs}" "^package:${TERMINAL_PKG}\$"
 fi
 
+# --- 2b. Terminal app version (dumpsys package versionName) ---------------
+term_version="$(printf '%s\n' "${pkg_dump}" | sed -n 's/.*versionName=\([^[:space:]]*\).*/\1/p' | head -n 1)"
+if [[ -n "${term_version}" ]]; then
+  pass "terminal version: ${term_version} (${TERMINAL_PKG})"
+else
+  fail "could not read versionName for ${TERMINAL_PKG} from dumpsys package (unsupported device, or package absent)"
+fi
+
 # --- 3. charge limit on user 0 and the Guest profile (if present) ---------
 adaptive="$(adb_shell settings get --user 0 secure adaptive_charging_enabled 2>/dev/null || true)"
 mode="$(adb_shell settings get --user 0 secure charge_optimization_mode 2>/dev/null || true)"
@@ -140,7 +221,7 @@ else
   fail "charge limit not set on user 0 (adaptive_charging_enabled=${adaptive}, charge_optimization_mode=${mode}); run scripts/set-charge-limit.sh"
 fi
 
-if [[ -n "${GUEST_ID}" ]]; then
+if [[ -n "${GUEST_ID}" && "${guest_id_valid}" -eq 1 ]]; then
   guest_adaptive="$(adb_shell settings get --user "${GUEST_ID}" secure adaptive_charging_enabled 2>/dev/null || true)"
   guest_mode="$(adb_shell settings get --user "${GUEST_ID}" secure charge_optimization_mode 2>/dev/null || true)"
   if [[ "${guest_mode}" == "1" && "${guest_adaptive}" == "0" ]]; then
@@ -164,6 +245,11 @@ else
   fail "dumpsys battery returned nothing"
 fi
 
+# --- 4b. report-only app settings (host cannot read them reliably) --------
+# These are NOT pass/fail checks and are excluded from the summary counts.
+note "INFORMATIONAL (not counted): Terminal 'Keep awake' is a Terminal-app setting the host cannot read reliably via adb — confirm it is ON in Terminal > settings (gear)."
+note "INFORMATIONAL (not counted): Terminal 'Port control' 8022 is a Terminal-app setting the host cannot read reliably via adb — the end-to-end proof is the SSH-over-adb-forward checks below."
+
 # --- 5. adb forward -------------------------------------------------------
 # Remove first: a stale forward on the same local port would otherwise make
 # `adb forward` fail to bind/listen.
@@ -173,8 +259,8 @@ if "${ADB_BIN}" forward "tcp:${SSH_PORT}" "tcp:${SSH_PORT}" >/dev/null 2>&1; the
   if printf '%s\n' "${forward_list}" | grep -q "tcp:${SSH_PORT} tcp:${SSH_PORT}"; then
     pass "adb forward tcp:${SSH_PORT} -> tcp:${SSH_PORT} active"
   else
-    fail "adb forward returned success but forward --list does not show tcp:${SSH_PORT}"
-    info "${forward_list}"
+    fail "adb forward returned success but forward --list does not show tcp:${SSH_PORT} -> tcp:${SSH_PORT}"
+    info "forward --list output redacted (it embeds the device serial)"
   fi
 else
   fail "adb forward tcp:${SSH_PORT} tcp:${SSH_PORT} failed (stale forward? try: adb forward --remove tcp:${SSH_PORT})"
@@ -185,30 +271,44 @@ if [[ ! -r "${SSH_KEY}" ]]; then
   fail "SSH key not readable: ${SSH_KEY} (set SSH_KEY=/path/to/private_key)"
 else
   info "ssh -p ${SSH_PORT} -i ${SSH_KEY} droid@127.0.0.1"
-  ssh_rc=0
-  ssh_out="$(ssh -p "${SSH_PORT}" -i "${SSH_KEY}" \
-      -o BatchMode=yes \
-      -o IdentitiesOnly=yes \
-      -o ConnectTimeout=10 \
-      -o StrictHostKeyChecking=accept-new \
-      droid@127.0.0.1 \
-      'id; tmux -V; docker --version; docker run --rm hello-world | head -2' 2>&1)" || ssh_rc=$?
+  ssh_base=(ssh -p "${SSH_PORT}" -i "${SSH_KEY}"
+    -o BatchMode=yes
+    -o IdentitiesOnly=yes
+    -o ConnectTimeout=10
+    -o StrictHostKeyChecking=accept-new)
 
-  if [[ "${ssh_rc}" -eq 0 ]]; then
-    pass "ssh command completed"
+  # VM cold boot can take ~10-30s: poll `ssh ... true` up to ~60s total.
+  # Auth/host-key failures cannot be fixed by waiting, so fail fast on those.
+  ssh_start=$SECONDS
+  ssh_attempts=0
+  ssh_probe_rc=0
+  ssh_probe_out=""
+  ssh_ready=0
+  while :; do
+    ssh_attempts=$((ssh_attempts + 1))
+    ssh_probe_rc=0
+    ssh_probe_out="$("${ssh_base[@]}" droid@127.0.0.1 'true' 2>&1)" || ssh_probe_rc=$?
+    if [[ "${ssh_probe_rc}" -eq 0 ]]; then
+      ssh_ready=1
+      break
+    fi
+    case "${ssh_probe_out}" in
+      *"Permission denied"*|*"Host key verification failed"*|*"REMOTE HOST IDENTIFICATION HAS CHANGED"*|*"Too many authentication failures"*)
+        break
+        ;;
+    esac
+    if (( SECONDS - ssh_start >= SSH_READY_BUDGET_SECONDS )); then
+      break
+    fi
+    sleep 3
+  done
+
+  if [[ "${ssh_ready}" -ne 1 ]]; then
+    fail "ssh to droid@127.0.0.1:${SSH_PORT} not reachable after ${ssh_attempts} attempt(s) / $((SECONDS - ssh_start))s (rc ${ssh_probe_rc})"
     while IFS= read -r line; do
       [[ -n "${line}" ]] && info "${line}"
-    done <<< "${ssh_out}"
-    expect_match "droid uid 1000" "${ssh_out}" 'uid=1000\(droid\)'
-    expect_match "tmux installed" "${ssh_out}" 'tmux [0-9]'
-    expect_match "docker CLI present" "${ssh_out}" 'Docker version [0-9]'
-    expect_match "hello-world ran" "${ssh_out}" 'Hello from Docker'
-  else
-    fail "ssh to droid@127.0.0.1:${SSH_PORT} failed (exit ${ssh_rc})"
-    while IFS= read -r line; do
-      [[ -n "${line}" ]] && info "${line}"
-    done <<< "${ssh_out}"
-    case "${ssh_out}" in
+    done <<< "${ssh_probe_out}"
+    case "${ssh_probe_out}" in
       *"Connection closed"*|*"Connection reset"*)
         info "hint: the forwarder or sshd is not up — Terminal > settings > Port control must have 8022 ON,"
         info "      the VM must be running, and inside the VM 'ss -tln' must show :8022"
@@ -221,6 +321,89 @@ else
         info "hint: nothing is listening on the host-side forward — the VM (Terminal app) is probably not running"
         ;;
     esac
+  else
+    info "ssh reachable after ${ssh_attempts} attempt(s) / $((SECONDS - ssh_start))s"
+
+    if [[ "${PIXEL_VPS_OFFLINE}" == "1" ]]; then
+      # Offline: never pull. Use an already-present hello-world image, or skip.
+      remote_cmd='id; tmux -V; docker --version; if docker image inspect hello-world >/dev/null 2>&1; then docker run --rm --pull=never hello-world | head -2; else echo PIXEL_VPS_HELLO_SKIPPED; fi'
+    else
+      remote_cmd='id; tmux -V; docker --version; docker run --rm hello-world | head -2'
+    fi
+
+    ssh_rc=0
+    ssh_out="$("${ssh_base[@]}" droid@127.0.0.1 "${remote_cmd}" 2>&1)" || ssh_rc=$?
+
+    if [[ "${ssh_rc}" -eq 0 ]]; then
+      pass "ssh command completed"
+      while IFS= read -r line; do
+        [[ -n "${line}" ]] && info "${line}"
+      done <<< "${ssh_out}"
+      expect_match "droid uid 1000" "${ssh_out}" 'uid=1000\(droid\)'
+      expect_match "tmux installed" "${ssh_out}" 'tmux [0-9]'
+      expect_match "docker CLI present" "${ssh_out}" 'Docker version [0-9]'
+      if [[ "${PIXEL_VPS_OFFLINE}" == "1" ]]; then
+        if printf '%s\n' "${ssh_out}" | grep -q 'Hello from Docker'; then
+          pass "hello-world ran from the already-present local image (PIXEL_VPS_OFFLINE=1; no pull)"
+        elif printf '%s\n' "${ssh_out}" | grep -q 'PIXEL_VPS_HELLO_SKIPPED'; then
+          skip "hello-world skipped: PIXEL_VPS_OFFLINE=1 and no local hello-world image is present (no network pull attempted)"
+        else
+          fail "hello-world did not run under PIXEL_VPS_OFFLINE=1 and the local image was reported present (see ssh output above)"
+        fi
+      else
+        expect_match "hello-world ran" "${ssh_out}" 'Hello from Docker'
+      fi
+    else
+      fail "ssh command failed (exit ${ssh_rc})"
+      while IFS= read -r line; do
+        [[ -n "${line}" ]] && info "${line}"
+      done <<< "${ssh_out}"
+      case "${ssh_out}" in
+        *"Connection closed"*|*"Connection reset"*)
+          info "hint: the forwarder or sshd is not up — Terminal > settings > Port control must have 8022 ON,"
+          info "      the VM must be running, and inside the VM 'ss -tln' must show :8022"
+          ;;
+        *"Permission denied"*|*"publickey"*)
+          info "hint: authorized_keys is empty or belongs to a different key — inside the VM check"
+          info "      'wc -c ~/.ssh/authorized_keys' (expect ~101 bytes), owner droid, mode 600"
+          ;;
+        *"Connection refused"*)
+          info "hint: nothing is listening on the host-side forward — the VM (Terminal app) is probably not running"
+          ;;
+      esac
+    fi
+
+    # --- 6b. effective sshd config must be key-only ----------------------
+    keyonly_rc=0
+    keyonly_out="$("${ssh_base[@]}" droid@127.0.0.1 'sudo -n sshd -T' 2>&1)" || keyonly_rc=$?
+    if [[ "${keyonly_rc}" -ne 0 ]]; then
+      fail "could not read effective sshd config via 'sudo -n sshd -T' (exit ${keyonly_rc})"
+      while IFS= read -r line; do
+        [[ -n "${line}" ]] && info "${line}"
+      done <<< "${keyonly_out}"
+    else
+      keyonly_out="$(printf '%s\n' "${keyonly_out}" | tr -d '\r')"
+      expect_match "sshd effective PasswordAuthentication no" "${keyonly_out}" '^passwordauthentication no$'
+      expect_match "sshd effective KbdInteractiveAuthentication no" "${keyonly_out}" '^kbdinteractiveauthentication no$'
+      expect_match "sshd effective PubkeyAuthentication yes" "${keyonly_out}" '^pubkeyauthentication yes$'
+      expect_match "sshd effective PermitRootLogin no" "${keyonly_out}" '^permitrootlogin no$'
+      expect_match "sshd effective AuthenticationMethods publickey" "${keyonly_out}" '^authenticationmethods publickey$'
+    fi
+
+    # --- 6c. VM RAM >= 3000 MB total (report actual) ----------------------
+    ram_rc=0
+    ram_out="$("${ssh_base[@]}" droid@127.0.0.1 'free -m' 2>&1)" || ram_rc=$?
+    ram_total="$(printf '%s\n' "${ram_out}" | tr -d '\r' | awk '/^Mem:/ { print $2; exit }')"
+    if [[ "${ram_rc}" -ne 0 || ! "${ram_total}" =~ ^[0-9]+$ ]]; then
+      fail "could not read VM RAM from 'free -m' (exit ${ram_rc})"
+      while IFS= read -r line; do
+        [[ -n "${line}" ]] && info "${line}"
+      done <<< "${ram_out}"
+    elif (( 10#${ram_total} >= 3000 )); then
+      pass "VM RAM total ${ram_total} MB (>= 3000 MB required)"
+    else
+      fail "VM RAM total ${ram_total} MB is below 3000 MB — set Memory size ~4 GB in Terminal settings and restart the VM"
+    fi
   fi
 fi
 

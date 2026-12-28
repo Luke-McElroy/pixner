@@ -1,0 +1,4 @@
+# Fail on warning-or-higher findings; style/info notes are advisory.
+# (CI runs `shellcheck scripts/*.sh`, which picks this file up automatically.)
+severity=warning
+external-sources=true

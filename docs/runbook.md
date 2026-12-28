@@ -49,6 +49,84 @@ Key consequences of that picture:
 
 ---
 
+## 1a. Automation layer — the orchestrator (fast path)
+
+`scripts/pixel-vps.py` runs Phases 0–8 as one resumable command. The manual
+phases below remain the reference and the fallback; the orchestrator executes
+the same steps, it does not change them.
+
+```bash
+python3 scripts/pixel-vps.py setup --profile guest      # recommended/default
+python3 scripts/pixel-vps.py verify                     # end-to-end check
+python3 scripts/pixel-vps.py doctor [--out FILE]        # redacted health bundle
+python3 scripts/pixel-vps.py status                     # last known phase state
+python3 scripts/pixel-vps.py deploy --dir <app> --port <vm_port> [--name N] [--container-port N]
+```
+
+`setup` phases, in order:
+
+```
+preflight → profile-resolve → terminal-enable → terminal-first-launch →
+terminal-settings → ssh-key → vm-bootstrap → docker → charge-limit → verify
+```
+
+- **State and resume.** State is written atomically to
+  `~/.local/state/pixel-vps/state.json` (`PIXEL_VPS_STATE_DIR` overrides the
+  directory). It holds phase status, ids and paths — never serials, private
+  keys or tokens. A rerun resumes: each phase has a read-only postcondition
+  check and is skipped only if that postcondition still verifies, so
+  re-running after a pause or failure is always safe. `setup --dry-run` makes
+  no device calls and writes nothing. Options: `--profile guest|owner`,
+  `--guest-id N`, `--skip-ui`, `--skip-docker`, `--non-interactive`.
+- **Exit codes.** `0` = done, `1` = failure, `2` = manual action needed. On
+  `2` the run prints a numbered `OWNER ACTION REQUIRED — phase <name>` block
+  with exact phone steps; do them, then **rerun the same command to resume**.
+- **Doctor.** `doctor` prints (and with `--out` writes, default
+  `<state dir>/doctor-<timestamp>.txt`) a redacted snapshot: state summary,
+  adb path/version, device count and states (serials omitted), Android
+  sdk/build, current user, users with guest/ephemeral flags, Terminal package
+  state per target user, battery lines, forwards (local ports only), SSH probe,
+  effective `sshd -T` settings and `docker ps`. It is read-only.
+- **UI automation (`scripts/ui-tap.py`, best-effort).** There is no adb API
+  for Terminal settings or first-run dialogs, so the orchestrator reads a
+  uiautomator XML dump and finds nodes by text / content-desc / resource-id.
+  It taps only the centre of a uniquely resolved node, refuses ambiguous
+  matches (exit 2), never taps destructive words (`cancel`, `deny`,
+  `remove guest`, `uninstall`, `delete`, …), and re-dumps before each tap.
+  When a screen cannot be driven safely it stops and prints the same manual
+  steps above as a guided fallback. Failure dumps are kept under
+  `<state dir>/ui-failures/`.
+
+### What still cannot be automated
+
+| Step | Why | What the scripts do instead |
+|---|---|---|
+| Enable USB debugging (Developer Options) | owner-only Settings UI; no adb path until it is on | preflight stops and prints the exact taps |
+| Accept the RSA "Allow USB debugging?" dialog | Android security prompt | pause and ask the owner to unlock + tap Allow |
+| Cold-boot unlock (owner, FBE) and opening Terminal after reboot | encryption needs owner credentials; foreground UI | pause with steps (unlock owner → switch to Guest → open Terminal) |
+| Google sign-in on a fresh account (owner mode) | account security UI | owner does it by hand |
+| Missing Linux Terminal feature/APEX | OS component is not present on the device | preflight detects absence and stops with guidance (update Android / Developer options → Linux development environment) |
+| Kernel fixes for Docker | kernel is fixed by the Android build | `DOCKER_KERNEL_OK` gate stops with the missing list |
+| Charge limit while powered off | OS is not running | documented caveat only (80% limit applies once booted) |
+| Arbitrary charge percentages | would need root | only the native 80% limit is set |
+| Recovering a deleted Guest profile / VM disk | removal destroys the VM disk | never automated; the scripts refuse to remove users |
+| An always-on guarantee | OS/VM lifecycle policies, battery, USB | Keep awake + owner keeps Terminal open; no SLA |
+
+### Profile comparison: guest (default) vs owner
+
+| | `--profile guest` — proven default | `--profile owner` — **built, pending a fresh-device replication run** |
+|---|---|---|
+| Server lives in | dedicated persistent Guest profile (`full.GUEST`) | the owner profile (user 0) |
+| Target user | `<guest_id>` (created/reused by `setup-guest.sh`) | `0` |
+| Intended for | the standard setup, replicated on real hardware | a phone with a **fresh Google account** (no separate Guest profile needed) |
+| USB debugging / adb | owner profile only | owner profile only (same) |
+| Charge-limit keys | user 0 **and** the Guest, per user | user 0 only (`set-charge-limit.sh --user 0`) |
+| Profile that must stay foreground | Guest, Terminal open, VM running | owner (user 0), Terminal open, VM running |
+| VM disk is lost if | the Guest profile is removed or recreated | Terminal app data is cleared, Terminal is uninstalled, or the phone is factory reset |
+| Hardware validation | replicated twice; real API run 2026-12-26–27 | none yet — treat as unvalidated |
+
+---
+
 ## 2. Requirements
 
 | Piece | Requirement |
@@ -312,15 +390,17 @@ In the Terminal (Guest profile, one line at a time, screenshot after each):
 
 ```
 mkdir -p ~/.ssh && chmod 700 ~/.ssh
-echo '<PUBKEY>' > ~/.ssh/authorized_keys
+echo <PUBKEY> > ~/.ssh/authorized_keys
 chmod 600 ~/.ssh/authorized_keys && wc -c ~/.ssh/authorized_keys
 ```
 
-`<PUBKEY>` is the literal single line from `$KEY.pub`
-(`ssh-ed25519 AAAA... pixel-vps`). It contains no single quotes, so
-`send-line.py` accepts it. If the screenshot after the `echo` shows a mangled
-line, clear it (DEL = `keyevent 67`) and resend; a long line occasionally
-loses characters over `input text`.
+`<PUBKEY>` is the literal public key string from `$KEY.pub`
+(`ssh-ed25519 AAAA... pixel-vps`). Type it **without quotes**: `send-line.py`
+rejects single quotes, and spaces are fine because `echo` joins its
+space-separated arguments with a single space, which reproduces the key line
+exactly. If the screenshot after the `echo` shows a mangled line, clear it
+(DEL = `keyevent 67`) and resend; a long line occasionally loses characters
+over `input text`.
 
 `wc -c` must match the host-side byte count (~101 bytes for a typical ed25519
 key with comment). An empty or truncated `authorized_keys` still lets sshd
@@ -380,9 +460,9 @@ public key file passed as `$1`, for when you can fetch the repo inside the VM):
   does not work here. Do not "fix" port 22 by overriding the socket unit.
 - **Restart vs bootstrap** — if `systemctl restart ssh.service` succeeds, sshd
   is running as the enabled service (it is already enabled, so it comes back
-  after every VM boot). If it fails, fall back to
-  `sudo /usr/sbin/sshd -p 8022`, which works until the next VM boot — by then
-  the enabled service (which reads the drop-in) takes over.
+  after every VM boot). If it fails, treat it as fatal: check `sudo sshd -t`
+  and fix the drop-in. `scripts/vm-bootstrap.sh` has no direct-`sshd -p`
+  fallback either — a failed service restart stops it.
 - **`sudo sshd -t`** — validates the config; it should print nothing.
 
 ### Verify inside the VM
@@ -415,11 +495,13 @@ Expect `uid=1000(droid) gid=1000(droid) ...`, `tmux 3.5a`, and the kernel line
 | `adb forward` → `cannot bind listener: Address already in use` | stale forward on tcp:8022 | `adb forward --remove tcp:8022`, then re-add |
 | `Host key verification failed` / `REMOTE HOST IDENTIFICATION HAS CHANGED! ... Offending ECDSA key in known_hosts` | fresh VM generated a new SSH host key; old `[127.0.0.1]:8022` entry is stale | `ssh-keygen -R '[127.0.0.1]:8022'` on the host, then reconnect (`accept-new` is fine for this loopback-only setup). Never disable host-key checking globally or add `StrictHostKeyChecking=no` as a standing setting |
 
-### Key-only SSH hardening (manual, not in `vm-bootstrap.sh`)
+### Key-only SSH hardening (automatic in `vm-bootstrap.sh`; manual steps as reference)
 
-This hardening is **not yet automated in `scripts/vm-bootstrap.sh`**; do it by
-hand after the `Port 8022` drop-in works. Write
-`/etc/ssh/sshd_config.d/99-pixel-keyonly.conf` containing exactly:
+`scripts/vm-bootstrap.sh` now performs this hardening itself: it writes the
+drop-in, asserts the effective `sshd -T` values, appends the public key to
+`~/.ssh/authorized_keys` with dedupe, and fails if the service restart or an
+assertion fails. The manual equivalent, kept as reference/fallback, is to
+write `/etc/ssh/sshd_config.d/99-pixel-keyonly.conf` containing exactly:
 
 ```
 PasswordAuthentication no
@@ -529,6 +611,9 @@ What it does, in order:
    boots.
 7. Prints `docker --version`, `dockerd --version`, `docker compose version`
    and the service state.
+8. Enforces the `DOCKER_KERNEL_OK` gate itself before installing (it runs the
+   diagnostics and refuses to continue when prerequisites are missing) and
+   finishes with a smoke test (`docker run --rm hello-world`).
 
 Verified versions: Docker CE 29.10.2, `docker run --rm hello-world` pulls the
 arm64 image and prints `Hello from Docker!`.
@@ -682,19 +767,30 @@ bash scripts/verify.sh
 ```
 
 It checks: adb + single device; Guest profile present; Terminal `installed=true
-enabled=1` for the guest and listed by `pm list packages --user <guest_id> -e`;
-`adaptive_charging_enabled=0` and `charge_optimization_mode=1` on user 0 and
-on the guest user; prints the battery summary; (re)creates `adb forward tcp:8022 tcp:8022`;
-and runs over SSH:
+enabled=1` for the guest, listed by `pm list packages --user <guest_id> -e`,
+plus the Terminal app version; `adaptive_charging_enabled=0` and
+`charge_optimization_mode=1` on user 0 and on the guest user; prints the
+battery summary; (re)creates `adb forward tcp:8022 tcp:8022`; and runs over
+SSH:
 
 ```
 id; tmux -V; docker --version; docker run --rm hello-world | head -2
 ```
 
+Additional checks over SSH: the effective **key-only sshd settings** via
+`sudo -n sshd -T` (`passwordauthentication no`,
+`kbdinteractiveauthentication no`, `pubkeyauthentication yes`,
+`permitrootlogin no`, `authenticationmethods publickey`) and **VM RAM** from
+`free -m` (total must be ≥ 3000 MB; the actual value is printed). The SSH
+probe **retries** for a while instead of failing on the first attempt, because
+the VM may still be booting after a Terminal relaunch.
+
 Environment overrides: `SSH_KEY` (default `~/.ssh/id_ed25519_pixel`),
-`SSH_PORT` (default `8022`), `GUEST_ID` (default: auto-detect). It exits
-non-zero on any FAIL and prints a final `verify: ALL CHECKS PASSED` or
-`verify: NOT ALL CHECKS PASSED`.
+`SSH_PORT` (default `8022`), `GUEST_ID` (default: auto-detect),
+`PIXEL_VPS_OFFLINE=1` (skip the `hello-world` network pull: run the already
+present local image if there is one, otherwise report the step as skipped —
+never failed for lack of network). It exits non-zero on any FAIL and prints a
+final `verify: ALL CHECKS PASSED` or `verify: NOT ALL CHECKS PASSED`.
 
 ### Full phone power-off resume
 
@@ -736,15 +832,17 @@ calibration-charge caveat above is unchanged.
 
 | Script | Runs on | Purpose |
 |---|---|---|
+| `scripts/pixel-vps.py` | host | resumable orchestrator: `setup` (Phases 0–8), `verify`, `doctor [--out]`, `deploy --dir --port [--name] [--container-port]`, `status`; state in `~/.local/state/pixel-vps/state.json`; exit 0/1/2 |
+| `scripts/ui-tap.py` | host | uiautomator XML dump / find / tap by text, content-desc or resource-id; ambiguous match = failure; saves failure dumps under `<state dir>/ui-failures/` |
 | `scripts/find-adb.sh` | host | print adb path (`$ADB` → `PATH` → SDK → Downloads); exit 1 with install hint if missing |
-| `scripts/host-check.sh` | host | read-only preflight: adb, single authorized device, `pm list users`, current user, `dumpsys battery`; PASS/FAIL summary |
-| `scripts/setup-guest.sh` | host | create/reuse Guest profile, enable Terminal for it, verify, print `GUEST_ID=<n>` last |
-| `scripts/send-line.py` | host | type one command line into Terminal via `adb shell input`; `--focus` only when keyboard is down; `--stdin` supported |
+| `scripts/host-check.sh` | host | read-only preflight (6 checks): adb, single authorized device, `pm list users`, Terminal package present, current user `0` (FAIL for setup if not owner), `dumpsys battery`; PASS/FAIL summary; never prints serials |
+| `scripts/setup-guest.sh` | host | create/reuse persistent Guest profile, enable Terminal for it, verify, print `GUEST_ID=<n>` last; refuses an ephemeral guest, stops on ambiguous/multiple guests, failed `pm enable` is fatal |
+| `scripts/send-line.py` | host | type one command line into Terminal via `adb shell input`; keyboard-state fail-closed; `--focus` taps a screen-size-scaled point only when the keyboard is down; `--stdin` supported |
 | `scripts/set-charge-limit.sh` | host | native 80% limit on user 0 **and** the Guest profile (or one explicit `--user`), per-user key order enforced, read-back + battery print |
-| `scripts/verify.sh` | host | end-to-end verification; PASS/FAIL summary; non-zero exit on failure |
-| `scripts/vm-bootstrap.sh` | VM (droid) | apt tmux + openssh-server, optional pubkey file, Port 8022 drop-in, restart ssh, `ss -tln` |
+| `scripts/verify.sh` | host | end-to-end verification: adds Terminal version, key-only `sshd -T` assertions, VM RAM ≥ 3000 MB, SSH retries, `PIXEL_VPS_OFFLINE=1`; PASS/FAIL summary; non-zero exit on failure; serials redacted |
+| `scripts/vm-bootstrap.sh` | VM (droid) | apt tmux + openssh-server, optional pubkey file, Port 8022 drop-in, key-only hardening + `sshd -T` assertions, append-dedupe `authorized_keys`, restart ssh (fatal on failure, no direct-sshd fallback), `ss -tln` |
 | `scripts/vm-diagnose-docker.sh` | VM (droid/sudo) | kernel config + unshare + veth + cgroup probes → `DOCKER_KERNEL_OK` / `DOCKER_KERNEL_MISSING` |
-| `scripts/vm-install-docker.sh` | VM (droid) | iptables-legacy, Docker apt repo, Docker CE, docker group, enable service, versions |
+| `scripts/vm-install-docker.sh` | VM (droid) | enforces the `DOCKER_KERNEL_OK` gate, iptables-legacy, Docker apt repo, Docker CE, docker group, enable service, versions, smoke test |
 
 All shell scripts use `#!/usr/bin/env bash`, `set -euo pipefail`, and comments
 explaining the non-obvious choices (charge-limit key order, iptables-legacy,
@@ -768,7 +866,7 @@ library.
 | `input text` does nothing | keyboard down / Terminal not focused | check `mInputShown`; use `--focus` only when down; screenshot |
 | previous command appears pasted | tap while keyboard up hit paste icon | clear with DEL keyevents; screenshot; resend without `--focus` |
 | keys ignored after `systemctl status` | in `less` | send `q`; use `--no-pager` |
-| `wc -c ~/.ssh/authorized_keys` = 0 | key never typed / line mangled | retype the `echo '<pubkey>' > ...` line; screenshot; recheck |
+| `wc -c ~/.ssh/authorized_keys` = 0 | key never typed / line mangled | retype the quote-free `echo <pubkey> > ~/.ssh/authorized_keys` line; screenshot; recheck |
 | SSH `Permission denied (publickey,password)` | empty `authorized_keys`, wrong perms, wrong key offered | `wc -c` ~101, `ls -l` droid/600; `-i ~/.ssh/id_ed25519_pixel -o IdentitiesOnly=yes` |
 | SSH `Connection closed by 127.0.0.1` | Port control off / VM not running / sshd not listening | check `ss -tln` in VM; Port control 8022 ON; redo forward |
 | SSH `Connection refused` | nothing on host-side forward | start Terminal (VM); `verify.sh` recreates forward |
@@ -776,7 +874,7 @@ library.
 | `Host key verification failed` / `REMOTE HOST IDENTIFICATION HAS CHANGED! ... Offending ECDSA key in known_hosts` | fresh VM has a new host key; old `[127.0.0.1]:8022` entry stale | `ssh-keygen -R '[127.0.0.1]:8022'` on the host, reconnect (`accept-new` fine for loopback); never disable host-key checking globally or set `StrictHostKeyChecking=no` as a standing setting |
 | `Missing privilege separation directory: /run/sshd` | `/run` tmpfs, dir absent | `sudo mkdir -p /run/sshd`; restart ssh |
 | sshd listens on 22 only | drop-in missing/not read | `/etc/ssh/sshd_config.d/8022.conf` = `Port 8022`; `sudo sshd -t`; restart `ssh.service`; no ssh.socket override |
-| `systemctl restart ssh.service` fails | config or port conflict | `sudo sshd -t`; fallback `sudo /usr/sbin/sshd -p 8022`; check `ss -tln` |
+| `systemctl restart ssh.service` fails | config or port conflict | `sudo sshd -t`; fix the drop-in; check `ss -tln`; fatal in `vm-bootstrap.sh` (no direct `sshd -p` fallback) |
 | VM dies on screen-off | Keep awake OFF | Terminal gear → Keep awake ON |
 | ~959 MB RAM / OOM | memory not raised or VM not restarted | set ~4 GB, restart VM, `free -m` ~3875 |
 | pushed file missing in `/mnt/shared/Download` | guest virtiofs view is empty | type it, or `scp` after SSH |

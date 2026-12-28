@@ -78,9 +78,19 @@ done
 
 echo
 echo "== veth pair probe =="
-VETH_A="diagveth0"
-VETH_B="diagveth1"
-# Clean up first in case a previous run died between create and delete.
+# Unique names per run (PID suffix; Linux interface names are max 15 chars) so
+# concurrent runs cannot collide on "diagveth0". The EXIT trap removes the pair
+# even if the script is interrupted between create and delete; nothing else is
+# written to the system.
+VETH_A="dgv$$a"
+VETH_B="dgv$$b"
+cleanup_veth() {
+  "${SUDO[@]}" ip link del "${VETH_A}" 2>/dev/null || true
+}
+trap cleanup_veth EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
+# Clean up first in case a previous run with the same PID died mid-probe.
 "${SUDO[@]}" ip link del "${VETH_A}" 2>/dev/null || true
 if "${SUDO[@]}" ip link add "${VETH_A}" type veth peer name "${VETH_B}" 2>/dev/null; then
   printf 'ok    created veth pair %s <-> %s\n' "${VETH_A}" "${VETH_B}"

@@ -82,6 +82,40 @@ Do not record the device serial from `adb devices` anywhere. If the preflight
 fails, stop here and fix the link via [`../AGENTS.md`](../AGENTS.md) Phase 5 /
 `scripts/verify.sh` — nothing below will work without it.
 
+### Fast path — `pixel-vps.py deploy`
+
+```bash
+python3 scripts/pixel-vps.py deploy --dir <app-path-on-host> --port <vm_port> \
+  [--name <app>] [--container-port <container_port>]
+```
+
+`deploy` does the mechanical part of sections 3–7 for you:
+
+- streams the directory to `~/apps/<name>` over SSH with a tar that excludes
+  `._*` (AppleDouble), `.git` and `.env`, then verifies the **sha256** of the
+  Compose file / `Dockerfile` on the VM against the host;
+- transfers `.env` with scp if present — its **contents are never read or
+  printed** (if absent, nothing is invented; you get the exact scp line);
+- runs `docker compose up -d --build` when a Compose file is present, or
+  `docker build` + `docker run -d --restart unless-stopped -p <port>:<container-port>`
+  for a bare Dockerfile (`--container-port` is required then; `--name`
+  defaults to the directory basename);
+- adds `adb forward tcp:<port> tcp:<port>`, then attempts the Terminal
+  **Port control** entry via uiautomator (best-effort; `--skip-port-control-ui`
+  prints the owner steps instead);
+- health-checks the app with `curl` **inside the VM** (retries ~20 s) and from
+  **the host** (retries ~30 s), and prints a rollback line
+  (`docker compose down`, or `docker rm -f` + `docker rmi` for a Dockerfile
+  deploy).
+
+It exits `0` when both curls answer, `2` when the app answers in the VM but the
+host cannot reach it (add the Port control entry, then curl again or rerun),
+and `1` on failure. `--dir` must contain a Compose file or a Dockerfile.
+
+The manual steps below remain the reference and the fallback — use them when
+`deploy` stops, when you want to inspect each stage by hand, or before
+declaring done (§7).
+
 ## 2. Access chain and preflight
 
 ```

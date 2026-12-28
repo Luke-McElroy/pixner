@@ -19,6 +19,25 @@ committing anything, and again before exposing the VM to any network.
 The scripts and docs use placeholders: `<guest_id>`, `<serial>`,
 `~/.ssh/id_ed25519_pixel`, `droid`, "the owner".
 
+### Local state and CI
+
+- **State lives outside the repo.** The orchestrator keeps its state at
+  `~/.local/state/pixel-vps/` (`state.json`, logs, doctor bundles,
+  `ui-failures/` dumps; override with `PIXEL_VPS_STATE_DIR`). It records phase
+  status, ids and paths only — no keys, tokens or serials. `.gitignore` also
+  ignores `.local-state/`, `state.json`, `runs/`, `doctor-*.txt` and
+  `ui-failures/` defensively in case a copy lands in the working tree.
+- **Doctor bundles are redacted.** `pixel-vps.py doctor` prints and writes a
+  health snapshot with serials omitted (`adb` output is reduced to counts and
+  states; forward lists drop the serial column), private keys never printed
+  and public keys never logged whole. Still read a bundle before sharing it.
+- **CI guards the repo.** `.github/workflows/ci.yml` runs on every push and
+  pull request: `bash -n` and shellcheck (`severity=warning`, configured in
+  `.shellcheckrc`), `py_compile`, the device-free unittest suite under
+  `tests/`, and a **gitleaks** secret scan (full history). The local suite
+  also scans repo text for private-key PEM headers and serial-shaped tokens.
+  No CI step talks to a device.
+
 ### If a key is ever committed
 
 Treat it as compromised and rotate immediately:
