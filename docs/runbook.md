@@ -59,25 +59,32 @@ the same steps, it does not change them.
 python3 scripts/pixner.py setup --profile guest      # recommended/default
 python3 scripts/pixner.py verify                     # end-to-end check
 python3 scripts/pixner.py doctor [--out FILE]        # redacted health bundle
+python3 scripts/pixner.py doctor --fast              # short adb/battery/device check
 python3 scripts/pixner.py status                     # last known phase state
 python3 scripts/pixner.py deploy --dir <app> --port <vm_port> [--name N] [--container-port N]
+python3 scripts/pixner.py rollback --name <app>      # restore the newest ~/apps/<app>.prev-*
+python3 scripts/pixner.py remove --name <app>        # stop/remove the app's containers
 ```
 
-`setup` phases, in order:
+`setup` phases, in order (11 postcondition-checked phases):
 
 ```
 preflight → profile-resolve → terminal-enable → terminal-first-launch →
-terminal-settings → ssh-key → vm-bootstrap → docker → charge-limit → verify
+terminal-settings → ssh-key → vm-bootstrap → docker → charge-limit → persistence → verify
 ```
 
 - **State and resume.** State is written atomically to
   `~/.local/state/pixner/state.json` (`PIXNER_STATE_DIR` overrides the
-  directory). It holds phase status, ids and paths — never serials, private
-  keys or tokens. A rerun resumes: each phase has a read-only postcondition
-  check and is skipped only if that postcondition still verifies, so
-  re-running after a pause or failure is always safe. `setup --dry-run` makes
-  no device calls and writes nothing. Options: `--profile guest|owner`,
-  `--guest-id N`, `--skip-ui`, `--skip-docker`, `--non-interactive`.
+  directory). It holds phase status, ids, paths and deploy metadata (app
+  name/port/mode/image tag plus the previous version record used by
+  `rollback`) — never serials, private keys or tokens. A rerun resumes: each
+  phase has a read-only postcondition check and is skipped only if that
+  postcondition still verifies, so re-running after a pause or failure is
+  always safe. `setup --dry-run` makes no device calls and writes nothing.
+  Options: `--profile guest|owner`, `--guest-id N`, `--skip-ui`,
+  `--skip-docker`, `--non-interactive`, `--ui-timeout SEC`,
+  `--download-wait SEC` (poll budget after the Install consent tap, default
+  600 s).
 - **Exit codes.** `0` = done, `1` = failure, `2` = manual action needed. On
   `2` the run prints a numbered `OWNER ACTION REQUIRED — phase <name>` block
   with exact phone steps; do them, then **rerun the same command to resume**.
@@ -87,6 +94,21 @@ terminal-settings → ssh-key → vm-bootstrap → docker → charge-limit → v
   sdk/build, current user, users with guest/ephemeral flags, Terminal package
   state per target user, battery lines, forwards (local ports only), SSH probe,
   effective `sshd -T` settings and `docker ps`. It is read-only.
+  `doctor --fast` prints only the adb/device/battery lines, the explicit
+  `ssh: skipped (--fast)` / `docker: skipped (--fast)` lines and a partial
+  verdict (`partial (--fast) — phone attached, battery read`); the TUI
+  dashboard calls it with a 10 s budget.
+- **Deploy, rollback, remove.** `deploy` spools the tar to a private temp
+  file, streams it into `~/apps/.staging-<name>-<token>`, verifies the archive
+  sha256 and the build-file hashes and the `.env` mode `600` there, builds in
+  staging (compose project pinned with `-p <name>`; bare Dockerfiles tagged
+  `pixner/<name>:<token>`), then swaps the old dir to
+  `~/apps/<name>.prev-<timestamp>` and starts from `~/apps/<name>`. A failed
+  or mismatched build leaves the running deployment untouched and cleans
+  staging. `rollback --name <name>` restores the newest `.prev-*` (moving the
+  current dir aside to a newer `.prev-*`) and restarts it; `remove --name
+  <name>` stops/removes only the containers — app dirs, `.prev-*` dirs and
+  `.env` stay on the VM.
 - **UI automation (`scripts/ui-tap.py`, best-effort).** There is no adb API
   for Terminal settings or first-run dialogs, so the orchestrator reads a
   uiautomator XML dump and finds nodes by text / content-desc / resource-id.
@@ -832,7 +854,8 @@ calibration-charge caveat above is unchanged.
 
 | Script | Runs on | Purpose |
 |---|---|---|
-| `scripts/pixner.py` | host | resumable orchestrator: `setup` (Phases 0–8), `verify`, `doctor [--out]`, `deploy --dir --port [--name] [--container-port]`, `status`; state in `~/.local/state/pixner/state.json`; exit 0/1/2 |
+| `scripts/pixner.py` | host | resumable orchestrator: `setup` (Phases 0–8, 11 phases incl. `persistence`), `verify`, `doctor [--out] [--fast]`, `deploy --dir --port [--name] [--container-port]`, `rollback --name`, `remove --name`, `status`; state in `~/.local/state/pixner/state.json`; exit 0/1/2 |
+| `scripts/pixner_common.py` | host | shared constants/helpers imported by `pixner.py`, `ui-tap.py`, `pixner-tui.py`: state-dir resolution (`PIXNER_*` + `PIXEL_VPS_*` aliases, one-time migration fallback), adb lookup, offline flag, serial-token redaction |
 | `scripts/ui-tap.py` | host | uiautomator XML dump / find / tap by text, content-desc or resource-id; ambiguous match = failure; saves failure dumps under `<state dir>/ui-failures/` |
 | `scripts/find-adb.sh` | host | print adb path (`$ADB` → `PATH` → SDK → Downloads); exit 1 with install hint if missing |
 | `scripts/host-check.sh` | host | read-only preflight (6 checks): adb, single authorized device, `pm list users`, Terminal package present, current user `0` (FAIL for setup if not owner), `dumpsys battery`; PASS/FAIL summary; never prints serials |

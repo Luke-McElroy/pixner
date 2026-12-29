@@ -68,6 +68,10 @@ class TuiHelperTests(unittest.TestCase):
             [sys.executable, str(ORCHESTRATOR), "doctor"],
         )
         self.assertEqual(
+            self.tui.build_command("doctor", params={"fast": True}),
+            [sys.executable, str(ORCHESTRATOR), "doctor", "--fast"],
+        )
+        self.assertEqual(
             self.tui.build_command("status"),
             [sys.executable, str(ORCHESTRATOR), "status"],
         )
@@ -121,6 +125,17 @@ class TuiHelperTests(unittest.TestCase):
             self.assertTrue(cmd[-1].endswith(".sh"))
             self.assertEqual(Path(cmd[-1]), SCRIPTS / script)
             self.assertTrue(Path(cmd[-1]).is_file())
+
+    def test_charge_limit_is_profile_aware(self):
+        guest = self.tui.build_command("charge-limit", profile="guest")
+        self.assertEqual(guest, ["bash", str(SCRIPTS / "set-charge-limit.sh")])
+        owner = self.tui.build_command("charge-limit", profile="owner")
+        self.assertEqual(
+            owner,
+            ["bash", str(SCRIPTS / "set-charge-limit.sh"), "--user", "0"],
+        )
+        with self.assertRaises(ValueError):
+            self.tui.build_command("charge-limit", profile="root")
 
     def test_unknown_action_is_rejected(self):
         with self.assertRaises(ValueError):
@@ -250,11 +265,12 @@ class TuiHelperTests(unittest.TestCase):
         self.assertEqual(info["battery_level"], "80")
         self.assertEqual(info["battery_policy"], "2")
         self.assertEqual(info["containers"], "web | Up 2 hours; api | Up 5 minutes")
-        # Invocation: orchestrator doctor, bounded timeout.
+        # Invocation: orchestrator doctor --fast (P2-5), 10s fast-path budget.
         cmd = run.call_args[0][0]
-        self.assertEqual(cmd[-1], "doctor")
+        self.assertEqual(cmd[-2:], ["doctor", "--fast"])
         self.assertEqual(cmd[1], str(ORCHESTRATOR))
-        self.assertEqual(run.call_args[1].get("timeout"), 20)
+        self.assertEqual(run.call_args[1].get("timeout"), 10)
+        self.assertEqual(self.tui.DOCTOR_TIMEOUT, 10)
 
     def test_quick_doctor_no_containers(self):
         fake = (
@@ -296,6 +312,40 @@ class TuiHelperTests(unittest.TestCase):
                 self.assertEqual(info, self.tui.UNKNOWN_INFO)
                 for value in info.values():
                     self.assertEqual(value, "unknown")
+
+    def test_quick_doctor_uses_fast_path_and_unknown_for_absent_fields(self):
+        """A fast-doctor bundle has no ssh/docker/current-user lines."""
+        fake = "\n".join([
+            "pixner doctor — 2026-01-01T00:00:00Z",
+            "state: /tmp/state.json (absent)",
+            "adb: /tmp/adb",
+            "adb version: Android Debug Bridge version 1.0.41",
+            "devices: count=1 states=device  (serials intentionally omitted)",
+            "battery: level: 80",
+            "battery: Charging policy: 2",
+            "ssh: skipped (--fast)",
+            "docker: skipped (--fast)",
+            "verdict: partial (--fast) — phone attached, battery read; full doctor for ssh/docker",
+        ]) + "\n"
+        with mock.patch.object(
+            self.tui.subprocess,
+            "run",
+            return_value=SimpleNamespace(stdout=fake, stderr="", returncode=0),
+        ) as run:
+            info = self.tui.quick_doctor()
+        self.assertEqual(info["devices"], "1")
+        self.assertEqual(info["battery_level"], "80")
+        self.assertEqual(info["battery_policy"], "2")
+        # Fields absent from fast output stay 'unknown', never None.
+        self.assertEqual(info["current_user"], "unknown")
+        self.assertEqual(info["containers"], "unknown")
+        lines = self.tui.dashboard_lines(info)
+        self.assertEqual(len(lines), 4)
+        self.assertIn("Current user: unknown", lines[1])
+        self.assertIn("Containers: unknown", lines[3])
+        self.assertNotIn("None", "\n".join(lines))
+        self.assertEqual(run.call_args[0][0][-2:], ["doctor", "--fast"])
+        self.assertEqual(run.call_args[1].get("timeout"), 10)
 
     def test_quick_doctor_nonzero_exit_returns_unknown(self):
         with self._fake_run("devices: count=1 states=device\n", returncode=1):

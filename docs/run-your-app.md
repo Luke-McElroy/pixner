@@ -92,25 +92,46 @@ python3 scripts/pixner.py deploy --dir <app-path-on-host> --port <vm_port> \
 
 `deploy` does the mechanical part of sections 3–7 for you:
 
-- streams the directory to `~/apps/<name>` over SSH with a tar that excludes
-  `._*` (AppleDouble), `.git`, `.env` and `.env.*`, then verifies the
-  **sha256** of the Compose file / `Dockerfile` on the VM against the host;
+- spools the directory to a private temp tar on the host (never buffered in
+  memory) and streams it over SSH into a NEW staging directory
+  `~/apps/.staging-<name>-<token>`; the tar excludes `._*` (AppleDouble),
+  `.git`, `.env` and `.env.*`. It verifies the uploaded archive's **sha256**
+  against the local file, extracts in staging, then verifies the **sha256** of
+  the Compose file / `Dockerfile` there against the host;
 - when a local `.env` exists, requires the app's `.dockerignore` to exclude
   both `.env` and `.env.*` (refuses to build otherwise), transfers `.env`
-  with scp, then `chmod 600`s it and verifies the mode with `stat` before
-  building — its **contents are never read or printed** (if absent, nothing is
-  invented; you get the exact scp line);
-- runs `docker compose up -d --build` when a Compose file is present, or
-  `docker build` + `docker run -d --restart unless-stopped -p <port>:<container-port>`
-  for a bare Dockerfile (`--container-port` is required then; `--name`
-  defaults to the directory basename);
+  into **staging** with scp, then `chmod 600`s it and verifies the mode with
+  `stat` before building — its **contents are never read or printed** and the
+  mode carries into `~/apps/<name>` when the directory is moved (if absent,
+  nothing is invented; you get the exact scp line);
+- builds **in staging**, so a failed build leaves the running deployment
+  untouched (the error says so and staging is cleaned; a timed-out build keeps
+  staging and says where it is). Compose runs `docker compose -p <name> build`
+  (project name pinned so container/network names stay stable) and later
+  `docker compose -p <name> up -d --no-build`; a bare Dockerfile builds the
+  version tag `pixner/<name>:<token>` and later runs `docker run -d --restart
+  unless-stopped -p <port>:<container-port>` (`--container-port` is required
+  then; `--name` defaults to the directory basename);
+- swaps: the current `~/apps/<name>` is moved aside to
+  `~/apps/<name>.prev-<timestamp>` (older `.prev-*` dirs are pruned, the
+  newest is kept), staging is moved to `~/apps/<name>`, and the container is
+  started from the new dir;
 - adds `adb forward tcp:<port> tcp:<port>`, then attempts the Terminal
   **Port control** entry via uiautomator (best-effort; `--skip-port-control-ui`
   prints the owner steps instead);
 - health-checks the app with `curl` **inside the VM** (retries ~20 s) and from
-  **the host** (retries ~30 s), and prints a rollback line
-  (`docker compose down`, or `docker rm -f` + `docker rmi` for a Dockerfile
-  deploy).
+  **the host** (retries ~30 s), and prints the exact next-step commands:
+  `rollback: python3 scripts/pixner.py rollback --name <name>` only when a
+  `.prev-*` version now exists after this deploy, and
+  `remove: python3 scripts/pixner.py remove --name <name>` always.
+
+`rollback --name <name>` restores the newest `~/apps/<name>.prev-<timestamp>`
+(current dir moves aside to a newer `.prev-*` rather than being deleted) and
+restarts the container from it; with no previous version it fails with
+`no previous version to roll back to`. `remove --name <name>` is the old
+stop/remove-only action, named honestly: it stops and removes the containers
+(`docker compose down`, or `docker rm -f` + `docker rmi` for the app's
+images) and leaves `~/apps/<name>`, its `.prev-*` dirs and `.env` in place.
 
 It exits `0` when both curls answer, `2` when the app answers in the VM but the
 host cannot reach it (add the Port control entry, then curl again or rerun),
@@ -192,8 +213,8 @@ vm 'chmod 600 ~/<app>/.env && stat -c %a ~/<app>/.env'   # must print 600
 ```
 
 - `.env` travels only over SSH/SCP to the VM home, mode `600` (verify with
-  `stat -c %a` → `600`), owned by `droid`. `pixner.py deploy` does the same
-  and aborts if the mode is not `600`.
+  `stat -c %a` → `600`), owned by `droid`. `pixner.py deploy` does the same in
+  its staging dir before the swap and aborts if the mode is not `600`.
 - Never commit it, never `COPY .env` into the image, never pass secrets as
   build args (`ARG`/`--build-arg` end up in image history).
 - Prefer runtime injection: `docker run --env-file ~/<app>/.env` (the bare
@@ -377,10 +398,15 @@ vm 'cd ~/<app> && docker compose up -d --build'
 
 Re-run section 7 after every update.
 
-**Roll back** — the previous tagged image is still on disk. Replace the running
+**Roll back** — with the fast path, `python3 scripts/pixner.py rollback
+--name <app>` swaps the newest `~/apps/<app>.prev-*` back, keeps the version
+you left at a newer `.prev-*`, and restarts it (see section 1's fast path).
+By hand: the previous tagged image is still on disk — replace the running
 container with `<app>:<old-version>` (Pattern A) or set `image:` back and
 `docker compose up -d`, then re-verify. Keep at least one previous tag until
-the new version has survived a restart test.
+the new version has survived a restart test. To stop an app without rolling
+back, `python3 scripts/pixner.py remove --name <app>` only removes the
+containers.
 
 **Cleanup** — only harmless leftovers:
 

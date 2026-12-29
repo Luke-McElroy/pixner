@@ -18,10 +18,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Resumable orchestrator CLI `scripts/pixel-vps.py`:
   `setup [--profile guest|owner] [--guest-id N] [--skip-ui] [--skip-docker]
   [--dry-run] [--non-interactive]`, `verify`, `doctor [--out]`,
-  `deploy --dir --port [--name] [--container-port]`, and `status`. Setup runs
-  ten postcondition-checked phases (`preflight` → `profile-resolve` →
-  `terminal-enable` → `terminal-first-launch` → `terminal-settings` → `ssh-key`
-  → `vm-bootstrap` → `docker` → `charge-limit` → `verify`), keeps JSON state at
+  `deploy --dir --port [--name] [--container-port]`, `rollback --name`,
+  `remove --name`, and `status`. Setup runs eleven postcondition-checked phases
+  (`preflight` → `profile-resolve` → `terminal-enable` →
+  `terminal-first-launch` → `terminal-settings` → `ssh-key` → `vm-bootstrap` →
+  `docker` → `charge-limit` → `persistence` → `verify`), keeps JSON state at
   `~/.local/state/pixel-vps/state.json`, and exits `0` done / `1` failure /
   `2` manual action needed with numbered OWNER ACTION steps (rerun the same
   command to resume).
@@ -68,6 +69,53 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `authorized_keys`, and has no direct-`sshd` fallback (a failed service
   restart is fatal); `vm-install-docker.sh` enforces the `DOCKER_KERNEL_OK`
   gate itself and finishes with a smoke test.
+
+### Fixed
+
+- **Tranche 1 — fail-closed ephemeral + behavioral charge proof, private
+  artifacts, deploy `.env` gate** (`fix(tranche1): fail-closed ephemeral +
+  behavioral charge proof, private artifacts, deploy .env gate`): an unknown
+  ephemeral flag is refused instead of assumed persistent; the charge limit is
+  proven behaviourally (`Charging policy: 2`) rather than by key reads alone;
+  state/logs/doctor bundles/failure dumps are written `0700`/`0600` under any
+  umask; deploy requires `.dockerignore` to exclude `.env` and `.env.*`,
+  transfers `.env` over scp, verifies mode `600`, and passes `--env-file` for
+  bare Dockerfiles.
+- **Tranche 2 — RAM gate, profile-aware verify/SSH binding, saved-settings
+  checks, status/doctor UX** (`fix(tranche2): RAM gate, profile-aware
+  verify/SSH binding, saved-settings checks, status/doctor UX`): Docker/RAM
+  work stops when the VM reports < 3000 MB; owner mode targets user 0 in
+  `verify.sh` and manual steps; adb-forward/SSH use is gated on the target
+  profile being foreground; Terminal settings are verified from the saved
+  settings dump (dialog confirmed, toggle checked); `status` prints a next
+  step and `doctor` ends with a plain verdict; TUI dashboard gains plain
+  glosses and `--text` refreshes status after each action.
+- **Tranche 3 — remote flock + attach, heartbeat, persistence phase, sentinel
+  bootstrap, fail-closed host key, WAITING framing** (`fix(tranche3): remote
+  flock + attach, heartbeat, persistence phase, sentinel bootstrap,
+  fail-closed host key, WAITING framing`): long VM jobs hold a fixed remote
+  `flock` with per-attempt run dirs and a rerun attaches instead of
+  relaunching; heartbeat lines at 30 s buckets with budget-scaled wording; a
+  new `persistence` phase checks SSH/RAM/Docker and enabled+active
+  ssh/docker services; typed bootstrap stops on a non-zero sentinel and
+  `--skip-ui` makes zero UI calls; a changed VM host key fails closed with the
+  exact `ssh-keygen -R` command; download waiting is framed as WAITING rather
+  than OWNER ACTION.
+- **Tranche 4 — staged deploys with real rollback/remove, fast doctor, shared
+  helpers, coverage audit** (`fix(tranche4): staged deploy + real
+  rollback/remove, fast doctor, shared common module`): deploy spools the tar
+  to a private temp file, streams it into `~/apps/.staging-<name>-<token>`,
+  verifies the uploaded sha256 and `.env` mode `600` in staging, builds a
+  versioned image there (compose project pinned with `-p`), then swaps the
+  live dir aside to `~/apps/<name>.prev-<timestamp>` before starting; a failed
+  build leaves the current deployment untouched and cleans staging. New
+  `rollback --name` swaps the newest `.prev-*` back and restarts it; the old
+  stop/remove-only action is now `remove --name` (containers only, dirs and
+  `.env` stay). `doctor --fast` runs short adb/battery/device checks only
+  (`ssh: skipped (--fast)`); the TUI dashboard uses it with a 10 s budget and
+  its charge-limit action is profile-aware. Shared constants, alias-preserving
+  state-dir resolution, adb lookup and serial redaction moved to
+  `scripts/pixner_common.py`; dead `port_ui_ok` removed.
 
 ### Security
 

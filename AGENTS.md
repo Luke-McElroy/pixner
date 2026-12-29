@@ -60,12 +60,17 @@ does; use them when the orchestrator stops or when you want to drive by hand.
 python3 scripts/pixner.py setup --profile guest     # recommended/default (proven)
 python3 scripts/pixner.py verify                    # end-to-end check
 python3 scripts/pixner.py doctor                    # redacted health snapshot
+python3 scripts/pixner.py doctor --fast             # short adb/battery/device checks (ssh/docker skipped)
 python3 scripts/pixner.py status                    # where the last run stopped
 python3 scripts/pixner.py setup --dry-run           # plan only, no device calls
+python3 scripts/pixner.py deploy --dir DIR --port N [--name NAME] [--container-port N]
+python3 scripts/pixner.py rollback --name NAME      # swap the newest ~/apps/<name>.prev-* back
+python3 scripts/pixner.py remove --name NAME        # stop/remove the app's containers (keeps dirs)
 ```
 
 Setup options: `--profile guest|owner`, `--guest-id N`, `--skip-ui`,
-`--skip-docker`, `--dry-run`, `--non-interactive`.
+`--skip-docker`, `--dry-run`, `--non-interactive`, `--ui-timeout SEC`,
+`--download-wait SEC`.
 
 **Exit codes:** `0` = done, `1` = failure, `2` = **manual action needed**. On
 exit `2` the script prints a numbered `OWNER ACTION REQUIRED — phase <name>`
@@ -74,10 +79,19 @@ Resume is postcondition-checked: a phase is skipped only if its read-only
 postcondition still verifies, so rerunning is always safe.
 
 **State** lives at `~/.local/state/pixner/state.json` (override with
-`PIXNER_STATE_DIR`), outside the repo; it records phase status and ids only
-— never serials, private keys or tokens. `doctor` writes a redacted bundle
-(default filename `doctor-<timestamp>.txt` in that same directory, or
-`--out FILE`).
+`PIXNER_STATE_DIR`), outside the repo; it records phase status, ids and deploy
+metadata (app name/port/mode/image tag and the previous version and previous
+deploy record for rollback) only — never serials, private keys or tokens.
+`doctor` writes a redacted bundle (default filename `doctor-<timestamp>.txt`
+in that same directory, or `--out FILE`). `doctor --fast` prints only
+adb/device/battery lines plus `ssh: skipped (--fast)` and a partial verdict.
+
+**Deploy** stages into `~/apps/.staging-<name>-<token>`, verifies the uploaded
+tar's sha256 and the `.env` mode `600` there, builds in staging (a failed build
+leaves the running deployment untouched), then swaps the old dir to
+`~/apps/<name>.prev-<timestamp>` and starts from `~/apps/<name>`. `rollback
+--name <name>` restores the newest `.prev-*` and restarts it; `remove --name
+<name>` only stops/removes the containers (app dirs and `.env` stay).
 
 | Orchestrator phase | What it does | Manual equivalent |
 |---|---|---|
@@ -90,6 +104,7 @@ postcondition still verifies, so rerunning is always safe.
 | `vm-bootstrap` | `vm-bootstrap.sh` over SSH: tmux, openssh, Port 8022, key-only hardening + `sshd -T` assertions, first SSH login | Phase 5 |
 | `docker` | `vm-diagnose-docker.sh` gate, `vm-install-docker.sh`, smoke test | Phase 6 |
 | `charge-limit` | 80% limit on user 0 and the Guest (owner mode: user 0 only) | Phase 7 |
+| `persistence` | force-stop/relaunch Terminal + lock/unlock; read-only check: ssh, VM RAM ≥ 3000 MB, docker info, ssh/docker enabled+active (manual phase) | Phase 8 step 1 |
 | `verify` | `verify.sh` end to end | Phase 8 |
 
 **Owner mode (`--profile owner`) — UNVALIDATED.** Targets user 0 directly,

@@ -3,12 +3,14 @@
 Terminal) into a private Docker server over adb + SSH.
 
 Subcommands
-  setup   [--profile guest|owner] [--guest-id N] [--skip-ui] [--skip-docker]
-          [--dry-run] [--non-interactive] [--ui-timeout SEC] [--download-wait SEC]
-  verify  [--profile guest|owner] [--guest-id N]
-  doctor  [--out [FILE]]
-  deploy  --dir DIR --port N [--name NAME] [--container-port N]
-          [--skip-port-control-ui]
+  setup    [--profile guest|owner] [--guest-id N] [--skip-ui] [--skip-docker]
+           [--dry-run] [--non-interactive] [--ui-timeout SEC] [--download-wait SEC]
+  verify   [--profile guest|owner] [--guest-id N]
+  doctor   [--out [FILE]] [--fast]
+  deploy   --dir DIR --port N [--name NAME] [--container-port N]
+           [--skip-port-control-ui]
+  rollback --name NAME
+  remove   --name NAME
   status
 
 Design notes
@@ -19,8 +21,16 @@ Design notes
     (PIXEL_VPS_STATE_DIR is still honoured as a legacy alias; see state_dir())
     and is written atomically (tmp + rename). Schema v1 fields: schema,
     profile_mode, target_user_id, guest_id, key_path, phases, last_error
-    (plus an optional additive "deploy" record: name/port/dir basename only).
-  * setup/deploy take a non-blocking fcntl.flock on <state>/pixner.lock.
+    (plus additive optional deploy records: "deploy" is the last deploy and
+    "app_deploys" maps an app name to {"current": ..., "prev": ...} metadata
+    so rollback can restore the previous version; dir basenames/ports only).
+  * setup/deploy/rollback/remove take a non-blocking fcntl.flock on
+    <state>/pixner.lock.
+  * deploy stages into ~/apps/.staging-<name>-<token>, verifies the uploaded
+    tar's sha256, builds there, then swaps the live dir aside to
+    ~/apps/<name>.prev-<timestamp> and starts from ~/apps/<name>. A failed
+    build never touches the running deployment. `rollback` swaps the newest
+    .prev-* back; `remove` only stops/removes containers (dirs stay).
   * --dry-run makes no adb/ssh calls and writes no state or log files.
   * Safety: no user is ever removed or switched, Terminal is never
     force-stopped, serials are never printed or stored (adb output is reduced
@@ -41,9 +51,9 @@ import json
 import os
 import re
 import shlex
-import shutil
 import subprocess
 import sys
+import tempfile
 import time
 import urllib.error
 import urllib.request
@@ -51,14 +61,18 @@ import xml.etree.ElementTree as ET
 from datetime import datetime
 from pathlib import Path
 
+SCRIPTS = Path(__file__).resolve().parent
+REPO_ROOT = SCRIPTS.parent
+if str(SCRIPTS) not in sys.path:
+    sys.path.insert(0, str(SCRIPTS))
+import pixner_common  # noqa: E402  (scripts/ must be on sys.path first)
+
 SCHEMA = 1
 TERMINAL_PKG = "com.android.virtualization.terminal"
 DEFAULT_ACTIVITY = TERMINAL_PKG + "/.new2.ui.MainActivity"
 SSH_PORT = 8022
 SSH_HOST = "127.0.0.1"
 SSH_TARGET = "droid@127.0.0.1"
-SCRIPTS = Path(__file__).resolve().parent
-REPO_ROOT = SCRIPTS.parent
 
 PHASES = [
     "preflight",
@@ -267,27 +281,18 @@ def run_bytes(argv, timeout=120, input=None, env=None):
 # state / lock
 # ---------------------------------------------------------------------------
 def state_dir():
-    # PIXNER_STATE_DIR is primary; PIXEL_VPS_STATE_DIR is kept as a
-    # backward-compatible alias for pre-rename setups.
-    base = os.environ.get("PIXNER_STATE_DIR") or os.environ.get("PIXEL_VPS_STATE_DIR")
-    if base:
-        return Path(os.path.expanduser(base))
-    new_dir = Path(os.path.expanduser("~/.local/state/pixner"))
-    # One-time migration fallback: if the new state dir has no state.json yet
-    # but the pre-rename dir does, keep using the old dir so an in-flight
-    # setup resumes instead of starting over.
-    old_dir = Path(os.path.expanduser("~/.local/state/pixel-vps"))
-    if not (new_dir / "state.json").exists() and (old_dir / "state.json").exists():
-        return old_dir
-    return new_dir
+    # Shared resolution in pixner_common: PIXNER_STATE_DIR is primary,
+    # PIXEL_VPS_STATE_DIR is a legacy alias, and an existing pre-rename
+    # ~/.local/state/pixel-vps/state.json is reused until the new dir has one.
+    return pixner_common.state_dir()
 
 
 def state_path():
     return state_dir() / "state.json"
 
 
-PRIVATE_DIR_MODE = 0o700
-PRIVATE_FILE_MODE = 0o600
+PRIVATE_DIR_MODE = pixner_common.PRIVATE_DIR_MODE
+PRIVATE_FILE_MODE = pixner_common.PRIVATE_FILE_MODE
 
 
 def _chmod_best_effort(path, mode):
@@ -423,28 +428,15 @@ class StateLock:
 # adb resolution and wrapper (never prints serials)
 # ---------------------------------------------------------------------------
 def find_adb():
-    env = os.environ.get("ADB")
-    if env:
-        path = os.path.expanduser(env)
-        if os.path.isfile(path) and os.access(path, os.X_OK):
-            return path
-        raise PixelError("$ADB is set to %r but that file is not executable" % env)
-    which = shutil.which("adb")
-    if which:
-        return which
-    for cand in (
-        "~/Library/Android/sdk/platform-tools/adb",
-        "~/Downloads/platform-tools/adb",
-        "~/Android/Sdk/platform-tools/adb",
-        "~/platform-tools/adb",
-    ):
-        path = os.path.expanduser(cand)
-        if os.path.isfile(path) and os.access(path, os.X_OK):
-            return path
-    raise PixelError(
-        "adb not found: install Android platform-tools (macOS: brew install --cask "
-        "android-platform-tools) or export ADB=/path/to/adb"
-    )
+    try:
+        return pixner_common.find_adb()
+    except pixner_common.AdbLookupError as exc:
+        if exc.kind == "env":
+            raise PixelError("$ADB is set to %r but that file is not executable" % exc.value)
+        raise PixelError(
+            "adb not found: install Android platform-tools (macOS: brew install --cask "
+            "android-platform-tools) or export ADB=/path/to/adb"
+        )
 
 
 class Adb:
@@ -653,9 +645,8 @@ def parse_battery(text):
 
 
 def offline_mode():
-    # PIXNER_OFFLINE is primary; PIXEL_VPS_OFFLINE is kept as a legacy alias.
-    value = (os.environ.get("PIXNER_OFFLINE") or os.environ.get("PIXEL_VPS_OFFLINE") or "").strip().lower()
-    return value not in ("", "0", "false", "no", "off")
+    # Shared in pixner_common: PIXNER_OFFLINE primary, PIXEL_VPS_OFFLINE alias.
+    return pixner_common.offline_mode()
 
 
 # ---------------------------------------------------------------------------
@@ -2996,7 +2987,18 @@ def doctor_verdict(adb_found, device_ok, ssh_ok, docker_rows, charge_policy):
     return "verdict: degraded — ssh is up but Docker reports no running containers"
 
 
+def fast_doctor_verdict(adb_found, device_ok):
+    """Pure `doctor --fast` verdict: claims only the checks that actually ran."""
+    if not adb_found:
+        return "verdict: unknown — doctor could not read the device (adb not found)"
+    if not device_ok:
+        return ("verdict: no phone attached — plug it in, unlock it, and accept the USB "
+                "debugging prompt, then rerun doctor")
+    return "verdict: partial (--fast) — phone attached, battery read; full doctor for ssh/docker"
+
+
 def cmd_doctor(args):
+    fast = bool(getattr(args, "fast", False))
     out_lines = []
     adb_found = False
     device_ok = False
@@ -3038,7 +3040,16 @@ def cmd_doctor(args):
         states, _rc, _err = adb.devices()
         add("devices: count=%d states=%s  (serials intentionally omitted)" % (len(states), ",".join(states) or "none"))
         device_ok = states == ["device"]
-        if device_ok:
+        if device_ok and fast:
+            # --fast: short adb/battery/device checks only; no ssh/docker work.
+            battery = adb.shell("dumpsys", "battery", timeout=15).stdout or ""
+            charge_policy = parse_battery(battery).get("policy")
+            for line in battery.splitlines():
+                if re.search(r"AC powered|USB powered|Wireless powered|status:|level:|Charging state:|Charging policy:", line):
+                    add("battery: " + line.strip())
+            add("ssh: skipped (--fast)")
+            add("docker: skipped (--fast)")
+        elif device_ok:
             sdk = (adb.shell("getprop", "ro.build.version.sdk", timeout=15).stdout or "").strip()
             build_id = (adb.shell("getprop", "ro.build.id", timeout=15).stdout or "").strip()
             add("android: sdk=%s build_id=%s" % (sdk or "?", build_id or "?"))
@@ -3093,7 +3104,10 @@ def cmd_doctor(args):
         else:
             add("device checks skipped: need exactly one device in state 'device'")
 
-    add(doctor_verdict(adb_found, device_ok, ssh_ok, docker_rows, charge_policy))
+    if fast:
+        add(fast_doctor_verdict(adb_found, device_ok))
+    else:
+        add(doctor_verdict(adb_found, device_ok, ssh_ok, docker_rows, charge_policy))
     text = "\n".join(out_lines) + "\n"
     sys.stdout.write(text)
     sys.stdout.flush()
@@ -3247,9 +3261,13 @@ def check_env_dockerignore(src, has_env):
     return None
 
 
-def deploy_env_chmod_cmd(name):
-    """Remote command: chmod 600 the deployed .env and print its mode."""
-    return 'chmod 600 "$HOME/apps/%s/.env" && stat -c %%a "$HOME/apps/%s/.env"' % (name, name)
+def deploy_env_chmod_cmd(name, workdir=None):
+    """Remote command: chmod 600 the deployed .env and print its mode.
+
+    workdir overrides the directory (staging); the default is ~/apps/<name>.
+    """
+    base = workdir or ("$HOME/apps/%s" % name)
+    return 'chmod 600 "%s/.env" && stat -c %%a "%s/.env"' % (base, base)
 
 
 def env_mode_from_stat(stdout):
@@ -3261,21 +3279,292 @@ def env_mode_ok(rc, stdout):
     return rc == 0 and env_mode_from_stat(stdout) == "600"
 
 
-def docker_env_file_flag(has_env, name):
+def docker_env_file_flag(has_env, name, workdir=None):
     if not has_env:
         return ""
-    return ' --env-file "$HOME/apps/%s/.env"' % name
+    base = workdir or ("$HOME/apps/%s" % name)
+    return ' --env-file "%s/.env"' % base
+
+
+def bare_docker_build_script(image, workdir):
+    """Remote script: build the (already version-tagged) image in workdir."""
+    return 'set -e\ncd "%s"\ndocker build -t %s .\n' % (workdir, image)
+
+
+def bare_docker_run_script(name, image, port, cport, has_env, workdir=None):
+    """Remote script: (re)create the container from an already-built image."""
+    return (
+        "set -e\n"
+        "docker rm -f %s >/dev/null 2>&1 || true\n"
+        "docker run -d --name %s --restart unless-stopped%s -p %d:%d %s\n"
+        % (name, name, docker_env_file_flag(has_env, name, workdir), port, cport, image)
+    )
 
 
 def bare_docker_script(name, image, port, cport, has_env):
     """Remote script for a bare-Dockerfile deploy (passes --env-file when .env exists)."""
+    workdir = "$HOME/apps/%s" % name
+    return (bare_docker_build_script(image, workdir)
+            + bare_docker_run_script(name, image, port, cport, has_env, workdir))
+
+
+def compose_project(name):
+    """Compose project name pinned to the app name (stable across staging dirs).
+
+    Compose v2 project names allow only [a-z0-9_-], so dots map to '-'.
+    Before staging, compose derived the project from the ~/apps/<name>
+    basename; pinning `-p <project>` keeps the same container/network/image
+    names now that the build happens in a .staging-* directory. Compose keeps
+    its default <project>-<service> image naming (no per-deploy tag needed:
+    `up -d --no-build` after a build in staging recreates containers from the
+    just-built image). Bare Dockerfiles get an explicit version tag
+    pixner/<name>:<token> instead.
+    """
+    return re.sub(r"[^a-z0-9_-]", "-", name.lower())
+
+
+def compose_build_script(project, workdir):
+    return 'set -e\ncd "%s"\ndocker compose -p %s build\n' % (workdir, project)
+
+
+def compose_up_script(project, workdir):
+    return 'set -e\ncd "%s"\ndocker compose -p %s up -d --no-build\n' % (workdir, project)
+
+
+# -- deploy staging / swap / rollback helpers (pure or remote-script builders) --
+SWAPPED_MARK = "PIXNER_SWAPPED"
+ROLLED_BACK_MARK = "PIXNER_ROLLED_BACK"
+
+
+def deploy_token():
+    """Run-unique token for the staging dir and (bare) image tag."""
+    return "%s-%s" % (stamp(), os.urandom(3).hex())
+
+
+def deploy_staging_name(name, token):
+    """Staging directory basename under ~/apps (never the live app dir)."""
+    return ".staging-%s-%s" % (name, token)
+
+
+def deploy_prev_name(name, ts):
+    """Previous-version directory basename under ~/apps."""
+    return "%s.prev-%s" % (name, ts)
+
+
+def spool_deploy_tar(src, dest=None):
+    """Tar src into a private (0600) temp FILE; return (path, sha256).
+
+    The archive is never held in memory: tar writes the file, and the upload
+    streams that file over ssh stdin. The caller deletes it (finally).
+    """
+    if dest is None:
+        fd, dest = tempfile.mkstemp(prefix="pixner-deploy-", suffix=".tar.gz")
+        os.close(fd)
+    dest = Path(dest)
+    _chmod_best_effort(dest, PRIVATE_FILE_MODE)
+    tar_env = os.environ.copy()
+    tar_env["COPYFILE_DISABLE"] = "1"
+    with open(dest, "wb") as fh:
+        proc = subprocess.run(deploy_tar_argv(src), stdout=fh, stderr=subprocess.PIPE,
+                              timeout=180, env=tar_env)
+    _chmod_best_effort(dest, PRIVATE_FILE_MODE)
+    if proc.returncode != 0 or dest.stat().st_size == 0:
+        tail = (proc.stderr or b"").decode("utf-8", "replace")[-200:]
+        raise PixelError("tar failed: %s" % tail)
+    return dest, sha256_file(dest)
+
+
+def ssh_stream_file(key_path, remote_cmd, local_path, timeout=300):
+    """Run remote_cmd over ssh with local_path streamed on stdin (file, not RAM)."""
+    argv = ssh_base(key_path) + [SSH_TARGET, remote_cmd]
+    try:
+        with open(local_path, "rb") as fh:
+            return subprocess.run(argv, stdin=fh, capture_output=True, timeout=timeout)
+    except subprocess.TimeoutExpired:
+        return subprocess.CompletedProcess(argv, 124, b"", ("timed out after %ss" % timeout).encode())
+    except FileNotFoundError as exc:
+        return subprocess.CompletedProcess(argv, 127, b"", str(exc).encode())
+
+
+def parse_digest(text):
+    """First 64-hex sha256 digest in text, or None."""
+    match = re.search(r"\b([0-9a-f]{64})\b", text or "")
+    return match.group(1) if match else None
+
+
+def deploy_stage_dir(name, token):
+    """Remote staging dir path in $HOME form (used inside remote shell cmds)."""
+    return "$HOME/apps/%s" % deploy_staging_name(name, token)
+
+
+def deploy_upload_cmd(staging):
+    """Remote shell: create a NEW staging dir and stream stdin into its tar."""
     return (
-        'set -e\ncd "$HOME/apps/%s"\n'
-        "docker build -t %s .\n"
+        "set -e\n"
+        'mkdir -p "$HOME/apps"\n'
+        'stage="$HOME/apps/%s"\n'
+        'rm -rf "$stage"\n'
+        'mkdir -p "$stage"\n'
+        'cat > "$stage/.deploy.tar"\n'
+        'sha256sum "$stage/.deploy.tar"\n'
+    ) % staging
+
+
+def deploy_extract_cmd(staging):
+    """Remote shell: extract the uploaded tar inside staging, then drop the tar."""
+    return (
+        "set -e\n"
+        'stage="$HOME/apps/%s"\n'
+        'tar -xzf "$stage/.deploy.tar" -C "$stage"\n'
+        'rm -f "$stage/.deploy.tar"\n'
+    ) % staging
+
+
+def deploy_cleanup_cmd(staging):
+    """Remote shell: remove a staging dir (never touches the live app dir)."""
+    return 'rm -rf "$HOME/apps/%s"' % staging
+
+
+def deploy_swap_cmd(name, staging, ts):
+    """Remote shell: move current aside to .prev-<ts>, staging -> live.
+
+    Older .prev-* dirs for this app are pruned after a successful move; the
+    newest one is always kept. Prints PIXNER_SWAPPED moved=1|0 prev=<dir>.
+    """
+    prev = deploy_prev_name(name, ts)
+    return (
+        "set -e\n"
+        'cd "$HOME/apps"\n'
+        'name="%s"\n'
+        'stage="%s"\n'
+        'prev="%s"\n'
+        '[ -d "$stage" ] || { echo "staging dir missing: $stage" >&2; exit 4; }\n'
+        "moved=0\n"
+        'if [ -e "$name" ]; then\n'
+        '  mv "$name" "$prev"\n'
+        "  moved=1\n"
+        "fi\n"
+        'mv "$stage" "$name"\n'
+        'if [ "$moved" = 1 ]; then\n'
+        '  for d in "$name".prev-*; do\n'
+        '    [ "$d" = "$prev" ] || rm -rf -- "$d"\n'
+        "  done\n"
+        "fi\n"
+        'echo "%s moved=$moved prev=$prev"\n'
+    ) % (name, staging, prev, SWAPPED_MARK)
+
+
+def parse_swap_output(stdout):
+    """Return (moved: bool, prev_basename|None) from deploy_swap_cmd output."""
+    for line in (stdout or "").splitlines():
+        line = line.strip()
+        if line.startswith(SWAPPED_MARK):
+            moved = False
+            prev = None
+            for part in line[len(SWAPPED_MARK):].split():
+                if part.startswith("moved="):
+                    moved = part[len("moved="):] == "1"
+                elif part.startswith("prev="):
+                    prev = part[len("prev="):] or None
+            return moved, prev
+    return False, None
+
+
+def parse_prev_dirs(stdout, name):
+    """Prev dir basenames for name, oldest -> newest (timestamps sort)."""
+    pat = re.compile(r"^%s\.prev-[A-Za-z0-9_.-]+$" % re.escape(name))
+    found = []
+    for line in (stdout or "").splitlines():
+        base = os.path.basename(line.strip().rstrip("/"))
+        if base and pat.match(base) and base not in found:
+            found.append(base)
+    return sorted(found)
+
+
+def rollback_swap_cmd(name, prev_base, ts):
+    """Remote shell: restore prev_base -> live; current moved aside to .prev-<ts>."""
+    aside = deploy_prev_name(name, ts)
+    return (
+        "set -e\n"
+        'cd "$HOME/apps"\n'
+        'name="%s"\n'
+        'prev="%s"\n'
+        'aside="%s"\n'
+        '[ -d "$prev" ] || { echo "no previous version to roll back to" >&2; exit 3; }\n'
+        "moved=0\n"
+        'if [ -e "$name" ]; then mv "$name" "$aside"; moved=1; fi\n'
+        'mv "$prev" "$name"\n'
+        'for d in "$name".prev-*; do\n'
+        '  [ "$d" = "$aside" ] || rm -rf -- "$d"\n'
+        "done\n"
+        'echo "%s restored=$name aside=$aside moved=$moved"\n'
+    ) % (name, prev_base, aside, ROLLED_BACK_MARK)
+
+
+def rollback_plan(prev_rec, cur_rec, has_compose, name):
+    """Pure plan for restarting the restored previous version.
+
+    Uses the stored metadata of the previous deploy when present; otherwise
+    falls back to the current deploy record's port/container_port and the
+    restored dir's mode (compose file present -> compose).
+    Returns {"mode", "port", "cport", "image"} or raises PixelError.
+    """
+    prev_rec = prev_rec or {}
+    cur_rec = cur_rec or {}
+    mode = prev_rec.get("mode") or ("compose" if has_compose else "dockerfile")
+    port = prev_rec.get("port")
+    if port is None:
+        port = cur_rec.get("port")
+    cport = prev_rec.get("container_port")
+    if cport is None:
+        cport = cur_rec.get("container_port")
+    if port is None:
+        raise PixelError("rollback: no recorded port for %r — deploy metadata missing from state; rerun deploy" % name)
+    if mode != "compose" and cport is None:
+        raise PixelError("rollback: no recorded --container-port for %r — deploy metadata missing from state; rerun deploy" % name)
+    return {
+        "mode": mode,
+        "port": int(port),
+        "cport": None if cport is None else int(cport),
+        "image": prev_rec.get("image"),
+    }
+
+
+def rollback_restart_script(name, plan, has_env):
+    """Remote script that restarts the restored ~/apps/<name> directory."""
+    live = "$HOME/apps/%s" % name
+    if plan["mode"] == "compose":
+        return compose_up_script(compose_project(name), live)
+    image = plan.get("image")
+    if image:
+        return bare_docker_run_script(name, image, plan["port"], plan["cport"], has_env)
+    return bare_docker_script(name, "pixner/%s" % name, plan["port"], plan["cport"], has_env)
+
+
+def remove_script(name, mode):
+    """Remote shell for `pixner.py remove`: stop/remove containers only.
+
+    Parity with the old deploy "rollback" line: compose -> `docker compose
+    down`; bare Dockerfile -> `docker rm -f` + `docker rmi` of the app's
+    images. Directories (~/apps/<name>, .prev-*) and .env are left in place.
+    """
+    if mode == "compose":
+        project = compose_project(name)
+        return (
+            "set -e\n"
+            'if [ -d "$HOME/apps/%s" ]; then\n'
+            '  cd "$HOME/apps/%s"\n'
+            "  docker compose -p %s down\n"
+            "else\n"
+            '  ids="$(docker ps -aq --filter \'label=com.docker.compose.project=%s\' || true)"\n'
+            '  [ -z "$ids" ] || docker rm -f $ids\n'
+            "fi\n"
+        ) % (name, name, project, project)
+    return (
+        "set -e\n"
         "docker rm -f %s >/dev/null 2>&1 || true\n"
-        "docker run -d --name %s --restart unless-stopped%s -p %d:%d %s\n"
-        % (name, image, name, name, docker_env_file_flag(has_env, name), port, cport, image)
-    )
+        "docker rmi -f $(docker images -q 'pixner/%s') >/dev/null 2>&1 || true\n"
+    ) % (name, name)
 
 
 def _validate_deploy_args(args):
@@ -3309,14 +3598,24 @@ def _validate_deploy_args(args):
     return src, compose, check_files, port, cport, name
 
 
-def _deploy_locked(args):
-    src, compose, check_files, port, cport, name = _validate_deploy_args(args)
+def _validate_app_name(name):
+    if not name or not re.fullmatch(r"[a-z0-9][a-z0-9_.-]{0,40}", name):
+        raise PixelError("app name %r invalid: use lowercase letters, digits, '_', '.' or '-' (max 41 chars)" % name)
+    return name
 
+
+def _app_preflight(args, name, verb, rerun):
+    """Shared preflight for deploy/rollback/remove.
+
+    Returns (key, state, profile, target, adb), or None after printing OWNER
+    ACTION steps when the phone is in the wrong foreground profile (the caller
+    returns exit 2). Raises PixelError for hard failures.
+    """
     adb = Adb(find_adb())
     states, _rc, _err = adb.devices()
     if states != ["device"]:
-        raise PixelError("deploy preflight: need exactly one adb device in state 'device' (count=%d states=%s); plug in/unlock the phone and rerun" % (
-            len(states), ",".join(states) or "none"))
+        raise PixelError("%s preflight: need exactly one adb device in state 'device' (count=%d states=%s); plug in/unlock the phone and rerun" % (
+            verb, len(states), ",".join(states) or "none"))
     try:
         state = load_state()
     except PixelError:
@@ -3324,134 +3623,222 @@ def _deploy_locked(args):
     profile, target = deploy_target_for(state, adb)
     if target is None:
         raise PixelError(
-            "deploy preflight: could not determine the target user (no state guest_id, no GUEST_ID, no single Guest profile); "
-            "run setup or pass GUEST_ID=<n>"
+            "%s preflight: could not determine the target user (no state guest_id, no GUEST_ID, no single Guest profile); "
+            "run setup or pass GUEST_ID=<n>" % verb
         )
     fg_ok, fg_detail = require_foreground_user(adb, target)
-    deploy_rerun = "python3 scripts/pixner.py deploy --dir %s --port %d" % (args.dir, args.port)
     if not fg_ok:
         ctx = Ctx(args, state, profile)
-        print_manual(ctx, "deploy-foreground", fg_detail,
-                     profile_switch_steps(profile) + ["Then rerun: " + deploy_rerun],
-                     rerun=deploy_rerun)
-        return 2
+        print_manual(ctx, "%s-foreground" % verb, fg_detail,
+                     profile_switch_steps(profile) + ["Then rerun: " + rerun],
+                     rerun=rerun)
+        return None
     key = resolve_key_path(state)
     if not os.path.isfile(key):
-        raise PixelError("deploy preflight: ssh key %s not found — run setup first (python3 scripts/pixner.py setup --profile %s)" % (key, profile))
+        raise PixelError("%s preflight: ssh key %s not found — run setup first (python3 scripts/pixner.py setup --profile %s)" % (verb, key, profile))
     if not adb.ensure_forward(SSH_PORT):
-        raise PixelError("deploy preflight: adb forward tcp:%d failed (stale forward? adb forward --remove tcp:%d)" % (SSH_PORT, SSH_PORT))
+        raise PixelError("%s preflight: adb forward tcp:%d failed (stale forward? adb forward --remove tcp:%d)" % (verb, SSH_PORT, SSH_PORT))
     ok, detail = ssh_probe(key)
     if not ok:
-        raise PixelError("deploy preflight: SSH failed (%s); open Terminal in the %s, confirm Port control 8022, then rerun (or run verify)" % (detail, profile_label(profile)))
+        raise PixelError("%s preflight: SSH failed (%s); open Terminal in the %s, confirm Port control 8022, then rerun (or run verify)" % (verb, detail, profile_label(profile)))
+    return key, state, profile, target, adb
 
-    remote_dir = "~/apps/%s" % name
 
-    # 1. stream the source tree (serialisation-safe, no resource forks or .env)
-    tar_env = os.environ.copy()
-    tar_env["COPYFILE_DISABLE"] = "1"
+def _deploy_cleanup_staging(key, staging):
+    """Best-effort remove of a staging dir (never touches the live app dir)."""
+    try:
+        ssh_exec(key, deploy_cleanup_cmd(staging), timeout=30)
+    except PixelError:
+        pass
+
+
+def _deploy_locked(args):
+    src, compose, check_files, port, cport, name = _validate_deploy_args(args)
+
+    deploy_rerun = "python3 scripts/pixner.py deploy --dir %s --port %d" % (args.dir, args.port)
+    pre = _app_preflight(args, name, "deploy", deploy_rerun)
+    if pre is None:
+        return 2
+    key, state, profile, target, adb = pre
+
+    token = deploy_token()
+    staging = deploy_staging_name(name, token)
+    stage_dir = deploy_stage_dir(name, token)
+    live_remote = "~/apps/%s" % name
+    live_dir = "$HOME/apps/%s" % name
+    ts = stamp()
     local_env = src / ".env"
     has_env = local_env.is_file()
-    tar_proc = run_bytes(deploy_tar_argv(src), timeout=180, env=tar_env)
-    if tar_proc.returncode != 0 or not tar_proc.stdout:
-        raise PixelError("tar failed: %s" % (tar_proc.stderr or b"").decode("utf-8", "replace")[-200:])
-    ssh_exec(key, "true", timeout=20)  # primes known_hosts (a host-key mismatch fails with the one-shot recovery command)
-    unpack = run_bytes(ssh_base(key) + [SSH_TARGET, "mkdir -p %s && tar -xz -C %s" % (remote_dir, remote_dir)],
-                       timeout=240, input=tar_proc.stdout)
-    if unpack.returncode != 0:
-        raise PixelError("uploading the source tree failed: %s" % (unpack.stderr or b"").decode("utf-8", "replace")[-200:])
-
-    # 2. sha256 compare for the files the deploy depends on
-    local_hashes = {f: sha256_file(src / f) for f in check_files}
-    remote = ssh_exec(key, "cd %s && sha256sum %s" % (remote_dir, " ".join(shlex.quote(f) for f in check_files)), timeout=30)
-    if remote.returncode != 0:
-        raise PixelError("remote sha256sum failed: %s" % (remote.stderr or "").strip()[-200:])
-    remote_hashes = {}
-    for line in (remote.stdout or "").splitlines():
-        parts = line.split()
-        if len(parts) >= 2:
-            remote_hashes[parts[1].lstrip("*")] = parts[0]
-    for fname, digest in local_hashes.items():
-        if remote_hashes.get(fname) != digest:
-            raise PixelError("sha256 mismatch for %s after upload (local %s, remote %s)" % (
-                fname, digest[:12], (remote_hashes.get(fname) or "missing")[:12]))
-
-    # 3. .env: transfer if present (never read/print values), otherwise instruct
-    if has_env:
-        if not scp_to(key, local_env, "%s/.env" % remote_dir):
-            raise PixelError("could not copy .env to the VM (its values were never read or printed)")
-        mode_proc = ssh_exec(key, deploy_env_chmod_cmd(name), timeout=30)
-        if not env_mode_ok(mode_proc.returncode, mode_proc.stdout):
-            raise PixelError(
-                "could not set/verify .env permissions on the VM (expected mode 600, chmod+stat exit %s, got %r); "
-                "refusing to continue. Its values were never read or printed."
-                % (mode_proc.returncode, env_mode_from_stat(mode_proc.stdout) or "no mode output")
-            )
-        log("deploy: transferred .env and verified mode 600 (contents not inspected/printed)")
-        env_note = "transferred .env, mode 600 verified (values not inspected)"
-    else:
-        env_note = "no .env in source dir; no env values invented"
-        print("deploy: no .env found in %s — nothing was invented on the VM." % src)
-        if (src / ".env.example").is_file():
-            print("  If the app needs values, create %s from .env.example on the host, fill it in, then:" % local_env)
-        else:
-            print("  If the app needs values, create %s on the host, then:" % local_env)
-        print("  scp -P %d -i %s %s droid@127.0.0.1:%s/.env" % (SSH_PORT, key, local_env, remote_dir))
-
-    # 4. build + start
     job = "deploy-" + name
-    if compose:
-        script = 'set -e\ncd "$HOME/apps/%s"\ndocker compose up -d --build\n' % name
-        res = remote_long_run(
-            key, job, script, timeout=DEPLOY_TIMEOUT,
-            progress=heartbeat_progress(deploy_label(name)),
-        )
-        tail = (res.get("log") or "").strip()
-        log("deploy: docker compose up output (tail):\n" + "\n".join(tail.splitlines()[-20:]))
-        if res.get("timed_out"):
-            raise PixelError(remote_timeout_error(res, "docker compose up -d --build", job, DEPLOY_TIMEOUT, key))
-        if res.get("rc") != 0:
-            raise PixelError("docker compose up -d --build failed (exit %s): %s" % (res.get("rc"), tail[-300:]))
-        mode = "compose"
-        rollback = "ssh -p %d -i %s %s 'cd ~/apps/%s && docker compose down'" % (SSH_PORT, key, SSH_TARGET, name)
-    else:
-        image = "pixner/%s" % name
-        script = bare_docker_script(name, image, port, cport, has_env)
-        res = remote_long_run(
-            key, job, script, timeout=DEPLOY_TIMEOUT,
-            progress=heartbeat_progress(deploy_label(name)),
-        )
-        tail = (res.get("log") or "").strip()
-        log("deploy: docker build/run output (tail):\n" + "\n".join(tail.splitlines()[-20:]))
-        if res.get("timed_out"):
-            raise PixelError(remote_timeout_error(res, "docker build/run", job, DEPLOY_TIMEOUT, key))
-        if res.get("rc") != 0:
-            raise PixelError("docker build/run failed (exit %s): %s" % (res.get("rc"), tail[-300:]))
-        mode = "dockerfile"
-        rollback = "ssh -p %d -i %s %s 'docker rm -f %s; docker rmi %s'" % (SSH_PORT, key, SSH_TARGET, name, image)
+    tar_path = None
+    staging_pending = True
+    moved = False
+    prev_kept = None
+    image = None
+    project = None
+    mode = None
 
-    # 5. adb forward for the app port
+    def fail_staging(message):
+        nonlocal staging_pending
+        _deploy_cleanup_staging(key, staging)
+        staging_pending = False
+        raise PixelError(message)
+
+    try:
+        # 1. spool the source tree to a private temp FILE (never held in RAM)
+        tar_path, local_digest = spool_deploy_tar(src)
+
+        # 2. stream the tar from that file into a NEW staging dir; verify sha256
+        ssh_exec(key, "true", timeout=20)  # primes known_hosts (host-key mismatch fails closed)
+        up = ssh_stream_file(key, deploy_upload_cmd(staging), tar_path, timeout=300)
+        up_err = (up.stderr or b"").decode("utf-8", "replace").strip()[-200:]
+        if up.returncode != 0:
+            fail_staging(
+                "uploading the source tree to staging failed: %s — the current deployment at %s was not touched; staging cleaned"
+                % (up_err, live_remote))
+        remote_digest = parse_digest((up.stdout or b"").decode("utf-8", "replace"))
+        if remote_digest != local_digest:
+            fail_staging(
+                "sha256 mismatch for the uploaded archive (local %s, remote %s) — the current deployment at %s was not touched; staging cleaned"
+                % (local_digest[:12], (remote_digest or "missing")[:12], live_remote))
+        log("deploy: uploaded tar to staging %s; sha256 verified (%s...)" % (staging, local_digest[:12]))
+
+        # 3. extract in staging and verify the build files there
+        ex = ssh_exec(key, deploy_extract_cmd(staging), timeout=240)
+        if ex.returncode != 0:
+            fail_staging(
+                "extracting the source tree in staging failed: %s — the current deployment at %s was not touched; staging cleaned"
+                % ((ex.stderr or "").strip()[-200:], live_remote))
+        local_hashes = {f: sha256_file(src / f) for f in check_files}
+        remote = ssh_exec(key, 'cd "%s" && sha256sum %s' % (stage_dir, " ".join(shlex.quote(f) for f in check_files)), timeout=30)
+        if remote.returncode != 0:
+            fail_staging(
+                "remote sha256sum in staging failed: %s — the current deployment at %s was not touched; staging cleaned"
+                % ((remote.stderr or "").strip()[-200:], live_remote))
+        remote_hashes = {}
+        for line in (remote.stdout or "").splitlines():
+            parts = line.split()
+            if len(parts) >= 2:
+                remote_hashes[parts[1].lstrip("*")] = parts[0]
+        for fname, digest in local_hashes.items():
+            if remote_hashes.get(fname) != digest:
+                fail_staging(
+                    "sha256 mismatch for %s in staging (local %s, remote %s) — the current deployment at %s was not touched; staging cleaned"
+                    % (fname, digest[:12], (remote_hashes.get(fname) or "missing")[:12], live_remote))
+
+        # 4. .env: copy into staging, chmod 600 + verify there (mode carries on mv)
+        if has_env:
+            if not scp_to(key, local_env, "%s/.env" % stage_dir):
+                fail_staging(
+                    "could not copy .env to the VM staging dir (its values were never read or printed) — the current deployment at %s was not touched; staging cleaned"
+                    % live_remote)
+            mode_proc = ssh_exec(key, deploy_env_chmod_cmd(name, stage_dir), timeout=30)
+            if not env_mode_ok(mode_proc.returncode, mode_proc.stdout):
+                fail_staging(
+                    "could not set/verify .env permissions in staging (expected mode 600, chmod+stat exit %s, got %r); "
+                    "refusing to continue — its values were never read or printed; the current deployment at %s was not touched; staging cleaned"
+                    % (mode_proc.returncode, env_mode_from_stat(mode_proc.stdout) or "no mode output", live_remote))
+            log("deploy: transferred .env to staging and verified mode 600 (contents not inspected/printed)")
+            env_note = "transferred .env to staging, mode 600 verified there (carried into ~/apps/%s; values not inspected)" % name
+        else:
+            env_note = "no .env in source dir; no env values invented"
+            print("deploy: no .env found in %s — nothing was invented on the VM." % src)
+            if (src / ".env.example").is_file():
+                print("  If the app needs values, create %s from .env.example on the host, fill it in, then:" % local_env)
+            else:
+                print("  If the app needs values, create %s on the host, then:" % local_env)
+            print("  scp -P %d -i %s %s droid@127.0.0.1:%s/.env" % (SSH_PORT, key, local_env, live_remote))
+
+        # 5. build in staging: a failure here leaves the current deployment untouched
+        if compose:
+            mode = "compose"
+            project = compose_project(name)
+            build_script = compose_build_script(project, stage_dir)
+            build_label = "docker compose -p %s build" % project
+        else:
+            mode = "dockerfile"
+            image = "pixner/%s:%s" % (name, token)
+            build_script = bare_docker_build_script(image, stage_dir)
+            build_label = "docker build -t %s" % image
+        res = remote_long_run(
+            key, job, build_script, timeout=DEPLOY_TIMEOUT,
+            progress=heartbeat_progress(deploy_label(name)),
+        )
+        tail = (res.get("log") or "").strip()
+        log("deploy: %s (staging) output (tail):\n%s" % (build_label, "\n".join(tail.splitlines()[-20:])))
+        if res.get("timed_out"):
+            staging_pending = False  # left in place: the remote job may still be writing
+            raise PixelError(
+                remote_timeout_error(res, build_label, job, DEPLOY_TIMEOUT, key)
+                + " Staging dir ~/apps/%s was left in place (the build may still be running); the current deployment at %s was not touched."
+                % (staging, live_remote))
+        if res.get("rc") != 0:
+            fail_staging(
+                "%s failed in staging (exit %s): %s — the current deployment at %s was not touched; staging cleaned"
+                % (build_label, res.get("rc"), tail[-300:], live_remote))
+
+        # 6. swap: current -> .prev-<ts>, staging -> live (moves inside ~/apps)
+        swap = ssh_exec(key, deploy_swap_cmd(name, staging, ts), timeout=60)
+        if swap.returncode != 0:
+            raise PixelError(
+                "swap into %s failed: %s — inspect ~/apps on the VM (the previous dir, if moved, is ~/apps/%s)"
+                % (live_remote, (swap.stderr or "").strip()[-200:], deploy_prev_name(name, ts)))
+        moved, prev_kept = parse_swap_output(swap.stdout)
+        if moved and not prev_kept:
+            prev_kept = deploy_prev_name(name, ts)
+        staging_pending = False  # staging was moved to the live dir
+
+        # 7. start from the new dir (the image was already built in staging)
+        if compose:
+            start_script = compose_up_script(project, live_dir)
+            started_note = "docker compose -p %s up -d --no-build" % project
+        else:
+            start_script = bare_docker_run_script(name, image, port, cport, has_env)
+            started_note = "docker run -d --restart unless-stopped from %s" % image
+        sres = remote_long_run(
+            key, job, start_script, timeout=DEPLOY_TIMEOUT,
+            progress=heartbeat_progress(deploy_label(name)),
+        )
+        stail = (sres.get("log") or "").strip()
+        log("deploy: %s output (tail):\n%s" % (started_note, "\n".join(stail.splitlines()[-20:])))
+        rollback_hint = ""
+        if moved:
+            rollback_hint = " Previous version is at ~/apps/%s; roll back with: python3 scripts/pixner.py rollback --name %s" % (prev_kept, name)
+        if sres.get("timed_out"):
+            raise PixelError(remote_timeout_error(sres, started_note, job, DEPLOY_TIMEOUT, key) + rollback_hint)
+        if sres.get("rc") != 0:
+            raise PixelError("starting from ~/apps/%s failed (exit %s): %s.%s" % (
+                name, sres.get("rc"), stail[-300:], rollback_hint))
+    finally:
+        if tar_path is not None:
+            try:
+                os.unlink(str(tar_path))
+            except OSError:
+                pass
+        if staging_pending:
+            _deploy_cleanup_staging(key, staging)
+
+    # 8. adb forward for the app port
     if not adb.ensure_forward(port):
         raise PixelError("adb forward tcp:%d tcp:%d failed (stale forward? adb forward --remove tcp:%d)" % (port, port, port))
 
-    # 6. Port control (best effort via ui-tap, otherwise exact owner steps)
+    # 9. Port control (best effort via ui-tap, otherwise exact owner steps)
     manual_port_steps = [
         "On the phone in the %s: Terminal app -> gear (Settings) -> Security -> Port control." % profile_label(profile),
         "Add port %d and make sure it is toggled ON (leave 8022 as is; ports below 1024 are rejected)." % port,
         "Then check from the host: curl -sS -m 5 http://127.0.0.1:%d/" % port,
     ]
-    port_ui_ok = False
     port_ui_note = ""
     if args.skip_port_control_ui:
         port_ui_note = "skipped (--skip-port-control-ui)"
     else:
         try:
             _ensure_port(adb.path, target, port)
-            port_ui_ok = True
             port_ui_note = "ok (saved Port control entry verified)"
         except (UiStepError, PixelError) as exc:
             port_ui_note = "UI flow did not complete: %s" % exc
 
-    # 7. health: in-VM curl (retry up to 20s), then host curl (retry up to 30s)
+    # 10. health: in-VM curl (retry up to 20s), then host curl (retry up to 30s)
     in_vm = None
     vm_deadline = time.time() + 20
     while True:
@@ -3469,28 +3856,55 @@ def _deploy_locked(args):
 
     evidence = [
         "deploy: name=%s dir=%s mode=%s port=%d%s" % (name, src.name, mode, port, (" container_port=%d" % cport) if cport is not None else ""),
-        "deploy: synced to %s via tar (excl ._* .git .env .env.*); sha256 verified for %s" % (remote_dir, ", ".join(check_files)),
+        "deploy: staged in ~/apps/%s (tar uploaded, archive sha256 verified), extracted; sha256 verified for %s" % (staging, ", ".join(check_files)),
         "deploy: .env: %s" % env_note,
-        "deploy: started (%s)" % ("docker compose up -d --build" if compose else "docker build + docker run -d --restart unless-stopped"),
+        "deploy: built: %s" % build_label,
+        "deploy: swapped into ~/apps/%s%s" % (
+            name, ("; previous version kept at ~/apps/%s" % prev_kept) if moved else " (first deploy; no previous version kept)"),
+        "deploy: started (%s)" % started_note,
         "deploy: adb forward tcp:%d -> tcp:%d active" % (port, port),
-        "deploy: port control: %s" % (port_ui_note or ("ok" if port_ui_ok else "not confirmed")),
+        "deploy: port control: %s" % port_ui_note,
         "deploy: in-VM curl http://127.0.0.1:%d/ -> %s" % (port, in_vm or "no response"),
         "deploy: host curl http://127.0.0.1:%d/ -> %s" % (port, host_code or "no response"),
-        "deploy: rollback: %s" % rollback,
     ]
+    if moved:
+        evidence.append(
+            "deploy: rollback: python3 scripts/pixner.py rollback --name %s (swaps back to the previous version now kept at ~/apps/%s)"
+            % (name, prev_kept))
+    else:
+        evidence.append("deploy: no previous version yet — rollback becomes available after the next deploy")
+    evidence.append(
+        "deploy: remove: python3 scripts/pixner.py remove --name %s (stops/removes the containers; keeps ~/apps/%s and any .prev-* dir)"
+        % (name, name))
     for line in evidence:
         log(line)
         print(line, flush=True)
 
     state = load_state()
-    state["deploy"] = {
+    record = {
         "name": name,
         "port": port,
         "dir": src.name,
         "mode": mode,
         "container_port": cport,
+        "image": image,
         "updated_at": now_iso(),
     }
+    apps = dict(state.get("app_deploys") or {})
+    entry = dict(apps.get(name) or {})
+    old = entry.get("current")
+    if old is None and (state.get("deploy") or {}).get("name") == name:
+        old = dict(state["deploy"])
+    entry["current"] = record
+    if moved:
+        entry["prev"] = dict(old) if old else {
+            "name": name, "mode": mode, "port": port, "container_port": cport, "image": None,
+        }
+    else:
+        entry["prev"] = None
+    apps[name] = entry
+    state["app_deploys"] = apps
+    state["deploy"] = record
     save_state(state)
 
     if in_vm is None:
@@ -3504,6 +3918,154 @@ def _deploy_locked(args):
                      manual_port_steps,
                      rerun="python3 scripts/pixner.py deploy --dir %s --port %d  (or just curl http://127.0.0.1:%d/)" % (args.dir, port, port))
         return 2
+    return 0
+
+
+def _restart_note(name, plan):
+    if plan["mode"] == "compose":
+        return "docker compose -p %s up -d --no-build" % compose_project(name)
+    return "docker run -d --restart unless-stopped from %s" % (plan.get("image") or ("pixner/%s" % name))
+
+
+def _app_has_compose(key, name):
+    probe = ('cd "$HOME/apps/%s" 2>/dev/null && '
+             "for f in docker-compose.yml docker-compose.yaml compose.yml compose.yaml; do "
+             '[ -f "$f" ] && { echo yes; exit 0; }; done; true' % name)
+    proc = ssh_exec(key, probe, timeout=30)
+    return "yes" in (proc.stdout or "")
+
+
+def _rollback_locked(args):
+    name = _validate_app_name(args.name)
+    rerun = "python3 scripts/pixner.py rollback --name %s" % name
+    pre = _app_preflight(args, name, "rollback", rerun)
+    if pre is None:
+        return 2
+    key, state, profile, target, adb = pre
+
+    listing = ssh_exec(key, 'ls -1d "$HOME/apps/%s".prev-* 2>/dev/null || true' % name, timeout=30)
+    prevs = parse_prev_dirs(listing.stdout, name)
+    if not prevs:
+        raise PixelError(
+            "rollback: no previous version to roll back to for app %r (~/apps/%s.prev-* does not exist; deploy twice to create one)"
+            % (name, name))
+    prev_base = prevs[-1]
+    ts = stamp()
+    res = ssh_exec(key, rollback_swap_cmd(name, prev_base, ts), timeout=60)
+    if res.returncode == 3 or "no previous version to roll back to" in (res.stderr or ""):
+        raise PixelError("rollback: no previous version to roll back to for app %r (it was already moved)" % name)
+    if res.returncode != 0:
+        raise PixelError("rollback: swapping ~/apps/%s back into ~/apps/%s failed: %s" % (
+            prev_base, name, (res.stderr or "").strip()[-200:]))
+    aside = deploy_prev_name(name, ts)
+    aside_kept = "moved=1" in (res.stdout or "")
+    if aside_kept:
+        log("rollback: restored ~/apps/%s -> ~/apps/%s; current kept at ~/apps/%s" % (prev_base, name, aside))
+    else:
+        log("rollback: restored ~/apps/%s -> ~/apps/%s (no live dir existed to keep aside)" % (prev_base, name))
+
+    has_compose = _app_has_compose(key, name)
+    env_proc = ssh_exec(key, 'test -f "$HOME/apps/%s/.env" && echo yes || echo no' % name, timeout=20)
+    has_env = "yes" in (env_proc.stdout or "")
+    apps = dict(state.get("app_deploys") or {})
+    entry = dict(apps.get(name) or {})
+    cur_rec = entry.get("current")
+    if cur_rec is None and (state.get("deploy") or {}).get("name") == name:
+        cur_rec = dict(state["deploy"])
+    prev_rec = entry.get("prev")
+    plan = rollback_plan(prev_rec, cur_rec, has_compose, name)
+
+    job = "deploy-" + name
+    script = rollback_restart_script(name, plan, has_env)
+    rres = remote_long_run(
+        key, job, script, timeout=DEPLOY_TIMEOUT,
+        progress=heartbeat_progress("rolling back %s" % name),
+    )
+    tail = (rres.get("log") or "").strip()
+    log("rollback: restart output (tail):\n" + "\n".join(tail.splitlines()[-20:]))
+    if rres.get("timed_out"):
+        raise PixelError(remote_timeout_error(rres, "rollback restart", job, DEPLOY_TIMEOUT, key))
+    if rres.get("rc") != 0:
+        raise PixelError("rollback: restarting ~/apps/%s failed (exit %s): %s" % (name, rres.get("rc"), tail[-300:]))
+
+    if not adb.ensure_forward(plan["port"]):
+        raise PixelError("rollback: adb forward tcp:%d failed (stale forward? adb forward --remove tcp:%d)" % (plan["port"], plan["port"]))
+    in_vm = None
+    deadline = time.time() + 15
+    while True:
+        in_vm = _in_vm_http(key, plan["port"])
+        if in_vm is not None or time.time() >= deadline:
+            break
+        time.sleep(2)
+    if in_vm is None:
+        raise PixelError(
+            "rollback: restored ~/apps/%s and restarted it, but the app does not answer inside the VM on port %d (check: ssh -p %d -i %s %s 'docker ps -a')"
+            % (name, plan["port"], SSH_PORT, key, SSH_TARGET))
+
+    restored = dict(prev_rec or {})
+    restored.update({
+        "name": name,
+        "port": plan["port"],
+        "mode": plan["mode"],
+        "container_port": plan["cport"],
+        "image": plan["image"],
+        "updated_at": now_iso(),
+    })
+    if not restored.get("dir"):
+        restored["dir"] = name
+    entry["current"] = restored
+    entry["prev"] = dict(cur_rec) if (aside_kept and cur_rec) else None
+    apps[name] = entry
+    state["app_deploys"] = apps
+    state["deploy"] = restored
+    save_state(state)
+
+    evidence = [
+        "rollback: restored ~/apps/%s -> ~/apps/%s (mode=%s port=%d)" % (prev_base, name, plan["mode"], plan["port"]),
+        ("rollback: the version that was live is kept at ~/apps/%s" % aside) if aside_kept
+        else "rollback: no live dir existed to keep aside",
+        "rollback: started (%s)" % _restart_note(name, plan),
+        "rollback: adb forward tcp:%d -> tcp:%d active" % (plan["port"], plan["port"]),
+        "rollback: in-VM curl http://127.0.0.1:%d/ -> %s" % (plan["port"], in_vm),
+    ]
+    if aside_kept:
+        evidence.append(
+            "rollback: rollback again (back to the version just replaced): python3 scripts/pixner.py rollback --name %s" % name)
+    evidence.append("rollback: remove: python3 scripts/pixner.py remove --name %s" % name)
+    for line in evidence:
+        log(line)
+        print(line, flush=True)
+    return 0
+
+
+def _remove_locked(args):
+    name = _validate_app_name(args.name)
+    rerun = "python3 scripts/pixner.py remove --name %s" % name
+    pre = _app_preflight(args, name, "remove", rerun)
+    if pre is None:
+        return 2
+    key, state, profile, target, adb = pre
+    apps = state.get("app_deploys") or {}
+    entry = apps.get(name) or {}
+    cur = entry.get("current")
+    if cur is None and (state.get("deploy") or {}).get("name") == name:
+        cur = state["deploy"]
+    mode = (cur or {}).get("mode")
+    if mode not in ("compose", "dockerfile"):
+        mode = "compose" if _app_has_compose(key, name) else "dockerfile"
+    res = ssh_exec(key, remove_script(name, mode), timeout=120)
+    if res.returncode != 0:
+        raise PixelError("remove: failed to stop/remove the containers for %r: %s" % (
+            name, ((res.stderr or res.stdout or "").strip()[-200:])))
+    evidence = [
+        "remove: stopped and removed the running container(s) for %s (mode=%s)" % (name, mode),
+        "remove: nothing was rolled back; ~/apps/%s and any ~/apps/%s.prev-* directories (and .env) were left in place"
+        % (name, name),
+        "remove: to deploy again: python3 scripts/pixner.py deploy --dir <local-dir> --port <port> --name %s" % name,
+    ]
+    for line in evidence:
+        log(line)
+        print(line, flush=True)
     return 0
 
 
@@ -3525,6 +4087,34 @@ def cmd_deploy(args):
             return 1
         finally:
             log.close()
+
+
+def _cmd_app_simple(args, verb, fn, detail):
+    with StateLock():
+        log_path = state_dir() / "runs" / (stamp() + "-%s.log" % verb)
+        log.open(log_path)
+        log("pixner %s %s log=%s" % (verb, detail, log_path))
+        try:
+            return fn(args)
+        except PixelError as exc:
+            try:
+                state = load_state()
+                state["last_error"] = ("%s: %s" % (verb, exc))[:500]
+                save_state(state)
+            except Exception:
+                pass
+            log("%s FAILED: %s" % (verb, exc))
+            return 1
+        finally:
+            log.close()
+
+
+def cmd_rollback(args):
+    return _cmd_app_simple(args, "rollback", _rollback_locked, "name=%s" % args.name)
+
+
+def cmd_remove(args):
+    return _cmd_app_simple(args, "remove", _remove_locked, "name=%s" % args.name)
 
 
 # ---------------------------------------------------------------------------
@@ -3561,6 +4151,8 @@ def build_parser():
     doctor = sub.add_parser("doctor", help="read-only diagnostic bundle (no serials) to stdout and optionally a file")
     doctor.add_argument("--out", nargs="?", const="", default=None, metavar="FILE",
                         help="also write the bundle to FILE (default: <state dir>/doctor-<ts>.txt)")
+    doctor.add_argument("--fast", action="store_true",
+                        help="short adb/battery/device checks only; the ssh and docker sections are skipped")
     doctor.set_defaults(func=cmd_doctor)
 
     deploy = sub.add_parser("deploy", help="sync a directory over SSH, build/start it, forward its port, health-check")
@@ -3570,6 +4162,14 @@ def build_parser():
     deploy.add_argument("--container-port", type=int, default=None, help="required with a bare Dockerfile (maps <port>:<container-port>)")
     deploy.add_argument("--skip-port-control-ui", action="store_true", help="do not try the Port control UI flow; print owner steps instead")
     deploy.set_defaults(func=cmd_deploy)
+
+    rollback = sub.add_parser("rollback", help="restore the previous version of a deployed app (newest ~/apps/<name>.prev-*) and restart it")
+    rollback.add_argument("--name", required=True, help="app name (as used with deploy --name / the default directory basename)")
+    rollback.set_defaults(func=cmd_rollback)
+
+    remove = sub.add_parser("remove", help="stop and remove the running containers for a deployed app (keeps app dirs and .env)")
+    remove.add_argument("--name", required=True, help="app name (as used with deploy --name / the default directory basename)")
+    remove.set_defaults(func=cmd_remove)
 
     status = sub.add_parser("status", help="print the state.json summary")
     status.set_defaults(func=cmd_status)

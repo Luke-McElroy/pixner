@@ -37,7 +37,13 @@ except ImportError:  # pragma: no cover - platform dependent
 ROOT = Path(__file__).resolve().parent.parent
 SCRIPTS_DIR = ROOT / "scripts"
 ORCHESTRATOR = SCRIPTS_DIR / "pixner.py"
-DOCTOR_TIMEOUT = 20
+if str(SCRIPTS_DIR) not in sys.path:
+    sys.path.insert(0, str(SCRIPTS_DIR))
+import pixner_common  # noqa: E402  (scripts/ must be on sys.path first)
+
+# Budget for the dashboard's `doctor --fast` call (adb/battery/device only).
+# Full `doctor` runs (menu action 3 / `pixner.py doctor`) are unchanged.
+DOCTOR_TIMEOUT = 10
 
 TITLE = "pixner — your Pixel VPS"
 TAGLINE = "Your old Pixel is a server now."
@@ -47,9 +53,10 @@ MIN_COLS = 54
 
 # Any 16-char alphanumeric token bounded by non-alphanumerics is treated as
 # serial-shaped and redacted. Deliberately broad: it is better to hide a
-# container name or hash than to ever draw a device serial.
-SERIAL_TOKEN_RE = re.compile(r"(?<![A-Za-z0-9])[A-Za-z0-9]{16}(?![A-Za-z0-9])")
-REDACTED = "[redacted]"
+# container name or hash than to ever draw a device serial. Shared with the
+# other host scripts via pixner_common (single source of truth).
+SERIAL_TOKEN_RE = pixner_common.SERIAL_TOKEN_RE
+REDACTED = pixner_common.REDACTED
 
 # Plain-language meaning of the orchestrator's exit codes; the numeric code is
 # always shown alongside the words.
@@ -110,7 +117,7 @@ UNKNOWN_INFO = {
 
 def redact_serials(text) -> str:
     """Replace anything that looks like a device serial with [redacted]."""
-    return SERIAL_TOKEN_RE.sub(REDACTED, str(text))
+    return pixner_common.redact_serials(text)
 
 
 # --------------------------------------------------------------------------
@@ -139,8 +146,13 @@ def build_command(action: str, profile: str = "guest", params=None) -> list:
         if profile not in ("guest", "owner"):
             raise ValueError("profile must be 'guest' or 'owner', got %r" % (profile,))
         return [sys.executable, str(ORCHESTRATOR), action, "--profile", profile]
-    if action in ("doctor", "status"):
-        return [sys.executable, str(ORCHESTRATOR), action]
+    if action == "doctor":
+        cmd = [sys.executable, str(ORCHESTRATOR), "doctor"]
+        if params.get("fast"):
+            cmd.append("--fast")
+        return cmd
+    if action == "status":
+        return [sys.executable, str(ORCHESTRATOR), "status"]
     if action == "deploy":
         directory = str(params.get("dir") or "").strip()
         if not directory:
@@ -163,7 +175,14 @@ def build_command(action: str, profile: str = "guest", params=None) -> list:
             cmd += ["--container-port", str(cport)]
         return cmd
     if action == "charge-limit":
-        return ["bash", str(SCRIPTS_DIR / "set-charge-limit.sh")]
+        # Profile-aware: owner mode sets only user 0; guest mode keeps the
+        # script default (user 0 AND the Guest profile, per user).
+        if profile not in ("guest", "owner"):
+            raise ValueError("profile must be 'guest' or 'owner', got %r" % (profile,))
+        cmd = ["bash", str(SCRIPTS_DIR / "set-charge-limit.sh")]
+        if profile == "owner":
+            cmd += ["--user", "0"]
+        return cmd
     if action == "host-check":
         return ["bash", str(SCRIPTS_DIR / "host-check.sh")]
     raise ValueError("unknown action: %r" % (action,))
@@ -231,14 +250,16 @@ def dashboard_lines(info) -> list:
 
 
 def quick_doctor() -> dict:
-    """Run `pixner.py doctor` (<=20s) and keep only whitelisted safe fields.
+    """Run `pixner.py doctor --fast` (<=10s) and keep only whitelisted fields.
 
+    Fast mode checks only adb/battery/device, so ssh/docker fields come back
+    absent and render as 'unknown' (never None). Full `doctor` is unchanged.
     Never raises: on any failure every field is 'unknown'.
     """
     info = dict(UNKNOWN_INFO)
     try:
         proc = subprocess.run(
-            build_command("doctor"),
+            build_command("doctor", params={"fast": True}),
             capture_output=True,
             text=True,
             timeout=DOCTOR_TIMEOUT,

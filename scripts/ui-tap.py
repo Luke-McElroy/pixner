@@ -45,25 +45,24 @@ import argparse
 import json
 import os
 import re
-import shutil
 import subprocess
 import sys
 import time
 import xml.etree.ElementTree as ET
 from datetime import datetime, timezone
 
+_SCRIPTS_DIR = os.path.dirname(os.path.abspath(__file__))
+if _SCRIPTS_DIR not in sys.path:
+    sys.path.insert(0, _SCRIPTS_DIR)
+import pixner_common  # noqa: E402  (scripts/ must be on sys.path first)
+
 DUMP_DIR = "/data/local/tmp"
 DUMP_PREFIX = "pixner-ui-"
 ADB_TIMEOUT = 20
-PRIVATE_DIR_MODE = 0o700
-PRIVATE_FILE_MODE = 0o600
+PRIVATE_DIR_MODE = pixner_common.PRIVATE_DIR_MODE
+PRIVATE_FILE_MODE = pixner_common.PRIVATE_FILE_MODE
 DUMP_TIMEOUT = 45
-KNOWN_ADB_LOCATIONS = (
-    "~/Library/Android/sdk/platform-tools/adb",
-    "~/Downloads/platform-tools/adb",
-    "~/Android/Sdk/platform-tools/adb",
-    "~/platform-tools/adb",
-)
+KNOWN_ADB_LOCATIONS = pixner_common.KNOWN_ADB_LOCATIONS
 BOUNDS_RE = re.compile(r"\[(-?\d+),(-?\d+)\]\[(-?\d+),(-?\d+)\]")
 
 
@@ -76,27 +75,17 @@ class UiTapError(Exception):
 # `adb devices`, so no serial can leak through this file)
 # --------------------------------------------------------------------------
 def find_adb(explicit=None):
-    if explicit:
-        path = os.path.expanduser(explicit)
-        if os.path.isfile(path) and os.access(path, os.X_OK):
-            return path
-        raise UiTapError("--adb %r is not an executable file" % explicit)
-    env = os.environ.get("ADB")
-    if env:
-        path = os.path.expanduser(env)
-        if os.path.isfile(path) and os.access(path, os.X_OK):
-            return path
-        raise UiTapError("$ADB is set to %r but that file is not executable" % env)
-    which = shutil.which("adb")
-    if which:
-        return which
-    for cand in KNOWN_ADB_LOCATIONS:
-        path = os.path.expanduser(cand)
-        if os.path.isfile(path) and os.access(path, os.X_OK):
-            return path
-    raise UiTapError(
-        "adb not found (pass --adb, export ADB=/path/to/adb, or install Android platform-tools)"
-    )
+    # Shared lookup in pixner_common; ui-tap keeps its own error type/wording.
+    try:
+        return pixner_common.find_adb(explicit)
+    except pixner_common.AdbLookupError as exc:
+        if exc.kind == "explicit":
+            raise UiTapError("--adb %r is not an executable file" % explicit)
+        if exc.kind == "env":
+            raise UiTapError("$ADB is set to %r but that file is not executable" % exc.value)
+        raise UiTapError(
+            "adb not found (pass --adb, export ADB=/path/to/adb, or install Android platform-tools)"
+        )
 
 
 def run_adb(adb, args, timeout=ADB_TIMEOUT):
@@ -115,20 +104,10 @@ def run_adb(adb, args, timeout=ADB_TIMEOUT):
 # state dir / failure dumps
 # --------------------------------------------------------------------------
 def state_dir():
-    # PIXNER_STATE_DIR is primary; PIXEL_VPS_STATE_DIR is a backward-compatible
-    # alias. Mirrors scripts/pixner.py state_dir(), including the one-time
-    # fallback to the pre-rename ~/.local/state/pixel-vps dir when it holds
-    # state.json and the new dir does not.
-    base = os.environ.get("PIXNER_STATE_DIR") or os.environ.get("PIXEL_VPS_STATE_DIR")
-    if base:
-        return os.path.expanduser(base)
-    new_dir = os.path.expanduser("~/.local/state/pixner")
-    old_dir = os.path.expanduser("~/.local/state/pixel-vps")
-    if not os.path.exists(os.path.join(new_dir, "state.json")) and os.path.exists(
-        os.path.join(old_dir, "state.json")
-    ):
-        return old_dir
-    return new_dir
+    # Shared resolution in pixner_common: PIXNER_STATE_DIR primary,
+    # PIXEL_VPS_STATE_DIR backward-compatible alias, one-time fallback to the
+    # pre-rename ~/.local/state/pixel-vps dir. ui-tap keeps returning a str.
+    return str(pixner_common.state_dir())
 
 
 def _chmod_best_effort(path, mode):
