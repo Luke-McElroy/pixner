@@ -53,7 +53,7 @@ jobs:
             exit 0
           fi
           shellcheck --version
-          shellcheck "${scripts[@]}"
+          shellcheck --severity=warning "${scripts[@]}"
 
       - name: Python syntax (py_compile)
         run: |

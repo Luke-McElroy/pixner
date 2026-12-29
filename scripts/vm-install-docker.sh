@@ -130,6 +130,7 @@ printf 'vm-install-docker: droid is in the docker group (a NEW login is needed f
 
 # --- 4. start now + autostart when the VM boots ---------------------------
 if ! sudo systemctl enable --now docker; then
+  # shellcheck disable=SC2016 # literal $/backticks in single-quoted message
   printf 'vm-install-docker: ERROR: `systemctl enable --now docker` failed — docker would not survive a VM reboot\n' >&2
   printf '  inspect: systemctl status --no-pager docker; journalctl -u docker -n 50 --no-pager\n' >&2
   exit 1
@@ -161,10 +162,12 @@ else
 fi
 printf '%s\n' "${smoke_out}"
 if [[ "${smoke_rc}" -ne 0 ]] || ! printf '%s\n' "${smoke_out}" | grep -q 'Hello from Docker'; then
+  # shellcheck disable=SC2016 # literal $/backticks in single-quoted message
   printf 'vm-install-docker: ERROR: smoke test `docker run --rm hello-world` FAILED (exit %s)\n' "${smoke_rc}" >&2
   printf '  inspect: systemctl status --no-pager docker; sudo iptables --version (must be legacy); DNS/network in the VM\n' >&2
   exit 1
 fi
 printf 'vm-install-docker: smoke test passed (Hello from Docker)\n'
+# shellcheck disable=SC2016 # literal $/backticks in single-quoted message
 printf '\nvm-install-docker: done. In the current Terminal shell open a new login (or `newgrp docker`) to pick up the docker group, then:\n'
 printf '  docker run --rm hello-world\n'

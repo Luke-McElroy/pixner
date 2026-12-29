@@ -170,6 +170,7 @@ if ! sudo systemctl enable ssh.service >/dev/null 2>&1; then
   exit 1
 fi
 if [[ "$(sudo systemctl is-enabled ssh.service 2>/dev/null || true)" != "enabled" ]]; then
+  # shellcheck disable=SC2016 # literal $/backticks in single-quoted message
   printf 'vm-bootstrap: ERROR: ssh.service is not enabled after `systemctl enable` (got "%s")\n' \
     "$(sudo systemctl is-enabled ssh.service 2>/dev/null || true)" >&2
   exit 1
@@ -188,6 +189,7 @@ printf 'vm-bootstrap: ssh.service enabled and restarted (listens on %s)\n' "${SS
 # A drop-in can be silently overridden by earlier config, so assert what sshd
 # will actually use, not just what we wrote.
 if ! effective_sshd_config="$(sudo sshd -T 2>&1)"; then
+  # shellcheck disable=SC2016 # literal $/backticks in single-quoted message
   printf 'vm-bootstrap: ERROR: `sudo sshd -T` failed; effective configuration unknown:\n%s\n' "${effective_sshd_config}" >&2
   exit 1
 fi

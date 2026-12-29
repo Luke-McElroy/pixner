@@ -171,6 +171,7 @@ if [[ "${guest_count}" -gt 1 ]]; then
   while IFS= read -r id; do
     [[ -n "${id}" ]] && printf 'setup-guest:   user id=%s type=GUEST\n' "${id}" >&2
   done <<< "${guest_ids}"
+  # shellcheck disable=SC2016 # literal $/backticks in single-quoted message
   printf 'setup-guest: no user was created, enabled, or removed. Inspect `cmd user list -v` / `dumpsys user` and ask the owner which guest to use.\n' >&2
   exit 1
 fi
@@ -194,6 +195,7 @@ if [[ -n "${guest_ids}" ]]; then
     true)
       printf 'setup-guest: REFUSING: existing Guest profile id=%s is EPHEMERAL (FLAG_EPHEMERAL/FLAG_EPHEMERAL_ON_CREATE or "All guests ephemeral: true").\n' "${guest_id}" >&2
       printf 'setup-guest: Android auto-removes ephemeral guests when the owner returns, which would destroy the VM disk, SSH keys and Docker images.\n' >&2
+      # shellcheck disable=SC2016 # literal $/backticks in single-quoted message
       printf 'setup-guest: NOT removing anything (never remove users) and NOT creating a second guest. A persistent guest is created from the owner profile with `pm create-user --guest Guest` while "All guests ephemeral" is false; report this to the owner and do not tap "Remove guest".\n' >&2
       exit 1
       ;;
@@ -218,6 +220,7 @@ else
   guest_id="$(printf '%s\n' "${create_out}" | sed -n 's/.*created user id \([0-9][0-9]*\).*/\1/p')"
   if [[ -z "${guest_id}" ]]; then
     printf 'setup-guest: failed to create Guest profile. Output was:\n  %s\n' "${create_out}" >&2
+    # shellcheck disable=SC2016 # literal $/backticks in single-quoted message
     printf 'setup-guest: do NOT remove existing users to make room; inspect `pm list users` and `dumpsys user` (profile limit or differently named profile) and ask the owner.\n' >&2
     exit 1
   fi
@@ -252,6 +255,7 @@ fi
 # the package was enabled. (Already-enabled on a re-run is still rc 0.)
 printf 'setup-guest: enabling %s for user %s\n' "${TERMINAL_PKG}" "${guest_id}"
 if ! enable_out="$(adb_shell pm enable --user "${guest_id}" "${TERMINAL_PKG}" 2>&1)"; then
+  # shellcheck disable=SC2016 # literal $/backticks in single-quoted message
   printf 'setup-guest: `pm enable --user %s %s` FAILED. Output was:\n' "${guest_id}" "${TERMINAL_PKG}" >&2
   [[ -n "${enable_out}" ]] && printf '  %s\n' "${enable_out}" >&2
   printf 'setup-guest: the Terminal package is not enabled for the guest; nothing was removed. Report the output above.\n' >&2
@@ -286,6 +290,7 @@ enabled_pkgs="$(adb_shell pm list packages --user "${guest_id}" -e 2>/dev/null |
 if printf '%s\n' "${enabled_pkgs}" | grep -qx "package:${TERMINAL_PKG}"; then
   printf 'setup-guest: pm list packages --user %s -e includes %s\n' "${guest_id}" "${TERMINAL_PKG}"
 else
+  # shellcheck disable=SC2016 # literal $/backticks in single-quoted message
   printf 'setup-guest: %s missing from `pm list packages --user %s -e`\n' "${TERMINAL_PKG}" "${guest_id}" >&2
   exit 1
 fi

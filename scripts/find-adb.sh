@@ -20,6 +20,7 @@ find_adb() {
       printf '%s\n' "${ADB}"
       return 0
     fi
+    # shellcheck disable=SC2016 # literal $/backticks in single-quoted message
     printf 'find-adb: $ADB is set to "%s" but that file is not executable\n' "${ADB}" >&2
     return 1
   fi

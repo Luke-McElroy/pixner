@@ -84,6 +84,7 @@ echo "== veth pair probe =="
 # written to the system.
 VETH_A="dgv$$a"
 VETH_B="dgv$$b"
+# shellcheck disable=SC2329 # invoked via EXIT trap below
 cleanup_veth() {
   "${SUDO[@]}" ip link del "${VETH_A}" 2>/dev/null || true
 }
