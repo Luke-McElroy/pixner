@@ -36,7 +36,8 @@ cable from your computer. No telemetry, and no account to create.
 > boot needs the owner to unlock the phone first. `--profile owner` is built
 > but not yet validated on hardware. UI automation is best-effort: when a
 > screen is ambiguous, the script stops and prints the exact taps.
-> [The full list of limits](docs/runbook.md#15-guardrails-repeat).
+> [The full list of limits](docs/runbook.md#what-still-cannot-be-automated) and
+> [what survives a reboot](docs/runbook.md#11-phase-8--persistence-and-what-survives-what).
 
 ## Give this to your agent
 
@@ -91,10 +92,13 @@ Check whether my phone can run pixner, read-only. Clone https://github.com/Luke-
 - shows the battery holding near 80% with `Charging policy 2` while the Guest profile is in the foreground (guest mode).
 
 **Prefer to run it yourself?** You need a Pixel with the Linux Terminal
-feature (Android 15+), a data-capable USB cable, and a computer with Python 3
-and `adb` (the scripts look for it, and tell you how to install it if it is
-missing). On the phone: unlock it, enable USB debugging in the owner profile,
-accept the RSA prompt.
+feature (Android 15+), a data-capable USB cable, and a computer running macOS
+or Linux with Python 3 and `adb` (the scripts look for it, and tell you how to
+install it if it is missing). Enable USB debugging in the owner profile before
+you start. Plan for **20–30 minutes**, most of it waiting. You will be needed
+at the phone three times: unlock it and accept the USB debugging prompt, tap
+the Terminal install consent (~607 MB), and confirm the Terminal settings if
+the script cannot drive them.
 
 ```bash
 git clone https://github.com/Luke-McElroy/pixner.git && cd pixner
@@ -103,8 +107,10 @@ python3 scripts/pixner.py setup --profile guest  # the same bring-up without the
 ```
 
 Exit code `2` is not a failure. It means a screen needs a person: do the
-printed **OWNER ACTION** steps on the phone, then rerun the same command to
-resume from the same phase.
+printed **OWNER ACTION** steps on the phone, then **press Enter** — the script
+re-checks and carries on from the same phase. (Driving it from an agent or a
+non-interactive shell? Rerun the same command instead; it resumes from the same
+phase.)
 
 ## How it works
 

@@ -22,8 +22,10 @@
 #   * GUARDRAIL: this script never removes or deletes users, and must never be
 #     extended to do so — `pm remove-user` / "Remove guest" destroys the VM
 #     disk, the SSH keys and the Docker images. See SECURITY.md.
-#   * If the guest's ephemeral flags cannot be determined, it warns loudly and
-#     continues without destroying anything.
+#   * FAILS CLOSED: if the existing or newly created guest's ephemeral flags
+#     cannot be determined ("unknown"), the script exits non-zero before
+#     enabling or reusing the Guest. Only an explicit persistent reading
+#     (ephemeral=false) continues. Nothing is ever removed or created twice.
 #
 # Output: progress lines on stdout; the LAST line is always GUEST_ID=<n>.
 set -euo pipefail
@@ -98,13 +100,14 @@ user_block() {
 }
 
 # classify_ephemeral <user block> <dumpsys user output>
-# Prints "true", "false" or "unknown". Conservative:
+# Prints "true", "false" or "unknown". Strictly tri-state:
 #   * an explicit FLAG_EPHEMERAL / FLAG_EPHEMERAL_ON_CREATE / ephemeral=true in
 #     the user's own record => true;
 #   * device-wide "All guests ephemeral: true" => true (any guest is ephemeral);
 #   * device-wide "All guests ephemeral: false" or an explicit ephemeral=false
 #     in the user record (with no ephemeral marker) => false;
-#   * otherwise unknown (caller must warn loudly, not destroy anything).
+#   * otherwise unknown — the caller treats this as fatal (fail closed) and
+#     never enables or reuses the Guest on an unknown reading.
 classify_ephemeral() {
   local block="$1" dump="$2"
   if printf '%s\n' "${block}" | grep -qE 'FLAG_EPHEMERAL'; then
@@ -185,25 +188,29 @@ fi
 
 if [[ -n "${guest_ids}" ]]; then
   guest_id="${guest_ids}"
-  printf 'setup-guest: reusing existing Guest profile id=%s\n' "${guest_id}"
-  # Show the matched record(s) so the caller can eyeball the flags/type.
-  ephemeral_snippet "$(user_block "${combined}" "${guest_id}")"
-
   guest_block="$(user_block "${combined}" "${guest_id}")"
   guest_ephemeral="$(classify_ephemeral "${guest_block}" "${list_dump}")"
   case "${guest_ephemeral}" in
     true)
       printf 'setup-guest: REFUSING: existing Guest profile id=%s is EPHEMERAL (FLAG_EPHEMERAL/FLAG_EPHEMERAL_ON_CREATE or "All guests ephemeral: true").\n' "${guest_id}" >&2
+      ephemeral_snippet "${guest_block}" >&2 || true
       printf 'setup-guest: Android auto-removes ephemeral guests when the owner returns, which would destroy the VM disk, SSH keys and Docker images.\n' >&2
       # shellcheck disable=SC2016 # literal $/backticks in single-quoted message
       printf 'setup-guest: NOT removing anything (never remove users) and NOT creating a second guest. A persistent guest is created from the owner profile with `pm create-user --guest Guest` while "All guests ephemeral" is false; report this to the owner and do not tap "Remove guest".\n' >&2
       exit 1
       ;;
     unknown)
-      printf 'setup-guest: WARNING: could not determine whether Guest profile id=%s is ephemeral (no FLAG_EPHEMERAL / "All guests ephemeral" marker in the listings).\n' "${guest_id}" >&2
-      printf 'setup-guest: WARNING: not removing or creating anything — continuing to reuse existing Guest id=%s. If this guest disappears after switching profiles it was ephemeral; report to the owner.\n' "${guest_id}" >&2
+      printf 'setup-guest: REFUSING: could not determine whether existing Guest profile id=%s is ephemeral (no FLAG_EPHEMERAL / isEphemeral / "All guests ephemeral" marker in the listings).\n' "${guest_id}" >&2
+      ephemeral_snippet "${guest_block}" >&2 || true
+      printf 'setup-guest: failing closed: not reusing or enabling this Guest, not removing anything, and not creating another.\n' >&2
+      # shellcheck disable=SC2016 # literal $/backticks in single-quoted message
+      printf 'setup-guest: inspect `cmd user list -v` and `dumpsys user` on the owner profile, record the output, and report to the owner before retrying.\n' >&2
+      exit 1
       ;;
     false)
+      printf 'setup-guest: reusing existing Guest profile id=%s\n' "${guest_id}"
+      # Show the matched record(s) so the caller can eyeball the flags/type.
+      ephemeral_snippet "${guest_block}"
       printf 'setup-guest: Guest profile id=%s is persistent (ephemeral=false)\n' "${guest_id}"
       ;;
   esac
@@ -242,7 +249,12 @@ else
       exit 1
       ;;
     unknown)
-      printf 'setup-guest: WARNING: could not determine whether the newly created Guest id=%s is ephemeral; verify it persists across a profile switch and report to the owner if it disappears.\n' "${guest_id}" >&2
+      printf 'setup-guest: REFUSING: could not determine whether the newly created Guest id=%s is ephemeral (no FLAG_EPHEMERAL / isEphemeral / "All guests ephemeral" marker in the listings).\n' "${guest_id}" >&2
+      ephemeral_snippet "${guest_block}" >&2 || true
+      printf 'setup-guest: failing closed before enabling the Terminal or reusing this Guest. It is NOT removed and no second guest is created.\n' >&2
+      # shellcheck disable=SC2016 # literal $/backticks in single-quoted message
+      printf 'setup-guest: inspect `cmd user list -v` and `dumpsys user` on the owner profile, record the output, and report to the owner before retrying.\n' >&2
+      exit 1
       ;;
     false)
       printf 'setup-guest: new Guest profile id=%s is persistent (ephemeral=false)\n' "${guest_id}"

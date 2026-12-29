@@ -260,6 +260,40 @@ else
   fail "dumpsys battery returned nothing"
 fi
 
+# --- 4a. charge-limit behavior proof (key readback alone is not proof) -----
+# The limit is proven only when the target profile is in the foreground, the
+# phone is on AC, and dumpsys battery reports `Charging policy: 2`. Missing AC
+# or an unreadable policy is a FAIL here, not a pass.
+current_user="$(adb_shell am get-current-user 2>/dev/null | tr -d '[:space:]' || true)"
+if [[ -n "${GUEST_ID}" && "${guest_id_valid}" -eq 1 ]]; then
+  charge_target_user="${GUEST_ID}"
+  charge_target_profile="Guest profile (user ${GUEST_ID})"
+else
+  charge_target_user="0"
+  charge_target_profile="owner profile (user 0)"
+fi
+ac_state="$(printf '%s\n' "${battery}" | awk -F: '/AC powered/ { gsub(/[[:space:]]/, "", $2); print tolower($2); exit }')"
+charge_policy="$(printf '%s\n' "${battery}" | sed -n 's/.*Charging policy:[[:space:]]*\([0-9][0-9]*\).*/\1/p' | head -n 1)"
+charge_level="$(printf '%s\n' "${battery}" | sed -n 's/.*level:[[:space:]]*\([0-9][0-9]*\).*/\1/p' | head -n 1)"
+charge_foreground_ok=0
+if [[ -n "${current_user}" && "${current_user}" == "${charge_target_user}" ]]; then
+  charge_foreground_ok=1
+fi
+if [[ "${charge_foreground_ok}" -eq 1 && "${ac_state}" == "true" && "${charge_policy}" == "2" ]]; then
+  pass "charge limit in effect: ${charge_target_profile} foreground, AC powered, Charging policy 2 (level ${charge_level:-unknown}%)"
+else
+  if [[ "${charge_foreground_ok}" -eq 1 ]]; then
+    foreground_text="yes"
+  else
+    foreground_text="no (current user ${current_user:-unknown})"
+  fi
+  fail "charge limit not proven in effect: ${charge_target_profile} foreground=${foreground_text}, AC=${ac_state:-unobservable}, Charging policy=${charge_policy:-unobservable}, level=${charge_level:-unknown}"
+  info "hint: leave plugged in with ${charge_target_profile} foreground, charge to 80%, rerun verify"
+  if [[ "${charge_level}" =~ ^[0-9]+$ ]] && (( 10#${charge_level} < 80 )); then
+    info "hint: below 80% the phone is still charging up to the limit; keys read back 0/1 is not proof by itself"
+  fi
+fi
+
 # --- 4b. report-only app settings (host cannot read them reliably) --------
 # These are NOT pass/fail checks and are excluded from the summary counts.
 note "INFORMATIONAL (not counted): Terminal 'Keep awake' is a Terminal-app setting the host cannot read reliably via adb — confirm it is ON in Terminal > settings (gear)."

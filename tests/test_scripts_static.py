@@ -83,6 +83,11 @@ def serial_allowlisted(rel_path: str) -> bool:
     return any(rel_path.startswith(prefix) for prefix in SERIAL_ALLOWLIST_PREFIXES)
 
 
+def format_serial_offender(rel_path: str, lineno: int) -> str:
+    """Failure report for a serial-shaped hit: location only, never the token."""
+    return f"{rel_path}:{lineno}: serial-shaped token (value redacted)"
+
+
 class TestShellSyntax(unittest.TestCase):
     def test_shell_scripts_parse_with_bash_n(self):
         scripts = sorted(SCRIPTS.glob("*.sh"))
@@ -135,8 +140,8 @@ class TestNoSecrets(unittest.TestCase):
             if serial_allowlisted(rel):
                 continue
             for lineno, line in enumerate(text.splitlines(), 1):
-                for match in SERIAL_RE.finditer(line):
-                    offenders.append(f"{rel}:{lineno}: serial-shaped token {match.group(0)!r}")
+                for _match in SERIAL_RE.finditer(line):
+                    offenders.append(format_serial_offender(rel, lineno))
         self.assertEqual(
             offenders,
             [],
@@ -149,6 +154,10 @@ class TestNoSecrets(unittest.TestCase):
         synthetic = "line1\n" + _key_header_canaries()[0] + "\n"
         self.assertTrue(any(c in synthetic for c in _key_header_canaries()))
         self.assertIsNotNone(SERIAL_RE.search("serial " + "A1B2C3D4E5F6G7H8" + " end"))
+        # Failure reports name the location only; the matched token never appears.
+        report = format_serial_offender("scripts/example.sh", 42)
+        self.assertIn("scripts/example.sh:42", report)
+        self.assertNotIn("A1B2C3D4E5F6G7H8", report)
         # Build-id style tokens with dots and lowercase hex must not match.
         self.assertIsNone(SERIAL_RE.search("CP3A.261005.002.A2"))
         self.assertIsNone(SERIAL_RE.search("deadbeefcafebabe0123456789abcdef"))

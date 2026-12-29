@@ -66,10 +66,10 @@ KEY="$HOME/.ssh/id_ed25519_pixel"
 [ -f "$KEY" ] || KEY="$HOME/.ssh/id_ed25519_pixel6"   # this Mac actually uses the _pixel6 key
 [ -f "$KEY" ] || echo "ERROR: no key at $KEY - set KEY to the host private key paired with the VM"
 ADB_BIN="$(bash scripts/find-adb.sh)"
-"$ADB_BIN" devices
+bash scripts/host-check.sh          # adb present, one authorized device, owner profile, battery
+python3 scripts/pixner.py doctor    # redacted snapshot (serials omitted, includes forwards)
 "$ADB_BIN" forward --remove tcp:8022 >/dev/null 2>&1 || true
 "$ADB_BIN" forward tcp:8022 tcp:8022
-"$ADB_BIN" forward --list
 vm() { ssh -p 8022 -i "$KEY" -o IdentitiesOnly=yes droid@127.0.0.1 "$@"; }
 vm 'uname -m; free -m | head -2; nproc; df -h /; docker --version; docker compose version; tmux -V'
 ```
@@ -78,9 +78,10 @@ Expect `aarch64`, `Mem:` total around 3900 MB, `Docker version 29.x`,
 `Docker Compose version v2.x`, `tmux 3.5a`. Scripts in `scripts/` take
 `SSH_KEY="$KEY"` if your key has another name.
 
-Do not record the device serial from `adb devices` anywhere. If the preflight
-fails, stop here and fix the link via [`../AGENTS.md`](../AGENTS.md) Phase 5 /
-`scripts/verify.sh` — nothing below will work without it.
+Do not record the device serial anywhere (`host-check.sh` and `doctor` redact
+it). If the preflight fails, stop here and fix the link via
+[`../AGENTS.md`](../AGENTS.md) Phase 5 / `scripts/verify.sh` — nothing below
+will work without it.
 
 ### Fast path — `pixner.py deploy`
 
@@ -92,10 +93,13 @@ python3 scripts/pixner.py deploy --dir <app-path-on-host> --port <vm_port> \
 `deploy` does the mechanical part of sections 3–7 for you:
 
 - streams the directory to `~/apps/<name>` over SSH with a tar that excludes
-  `._*` (AppleDouble), `.git` and `.env`, then verifies the **sha256** of the
-  Compose file / `Dockerfile` on the VM against the host;
-- transfers `.env` with scp if present — its **contents are never read or
-  printed** (if absent, nothing is invented; you get the exact scp line);
+  `._*` (AppleDouble), `.git`, `.env` and `.env.*`, then verifies the
+  **sha256** of the Compose file / `Dockerfile` on the VM against the host;
+- when a local `.env` exists, requires the app's `.dockerignore` to exclude
+  both `.env` and `.env.*` (refuses to build otherwise), transfers `.env`
+  with scp, then `chmod 600`s it and verifies the mode with `stat` before
+  building — its **contents are never read or printed** (if absent, nothing is
+  invented; you get the exact scp line);
 - runs `docker compose up -d --build` when a Compose file is present, or
   `docker build` + `docker run -d --restart unless-stopped -p <port>:<container-port>`
   for a bare Dockerfile (`--container-port` is required then; `--name`
@@ -184,14 +188,21 @@ scp -P 8022 -i "$KEY" -o IdentitiesOnly=yes <file> droid@127.0.0.1:~/<app>/
 
 ```bash
 scp -P 8022 -i "$KEY" -o IdentitiesOnly=yes <app-path-on-host>/.env droid@127.0.0.1:~/<app>/.env
-vm 'chmod 600 ~/<app>/.env && ls -l ~/<app>/.env'
+vm 'chmod 600 ~/<app>/.env && stat -c %a ~/<app>/.env'   # must print 600
 ```
 
-- `.env` travels only over SSH/SCP to the VM home, mode `600`, owned by `droid`.
+- `.env` travels only over SSH/SCP to the VM home, mode `600` (verify with
+  `stat -c %a` → `600`), owned by `droid`. `pixner.py deploy` does the same
+  and aborts if the mode is not `600`.
 - Never commit it, never `COPY .env` into the image, never pass secrets as
   build args (`ARG`/`--build-arg` end up in image history).
-- Prefer runtime injection: `docker run --env-file ~/<app>/.env` or Compose
-  `env_file:`. Include `.env` in `.dockerignore`.
+- Prefer runtime injection: `docker run --env-file ~/<app>/.env` (the bare
+  Dockerfile path of `pixner.py deploy` passes `--env-file` when `.env` exists)
+  or Compose `env_file:`.
+- Put **both** `.env` and `.env.*` in `.dockerignore` — the build context must
+  not receive any dotenv variant. `pixner.py deploy` refuses to build when a
+  local `.env` exists and `.dockerignore` does not effectively exclude both
+  (including any `!` negation that re-includes them).
 - In logs and your report print variable **names** only, never values.
 
 ## 4. Build for arm64 — natively on the phone

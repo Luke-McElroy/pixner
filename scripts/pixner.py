@@ -134,9 +134,10 @@ class _Log:
         self.path = None
 
     def open(self, path):
-        path.parent.mkdir(parents=True, exist_ok=True)
+        ensure_private_dir(path.parent)
         self.fh = open(path, "a", encoding="utf-8")
         self.path = path
+        _chmod_best_effort(path, PRIVATE_FILE_MODE)
 
     def close(self):
         if self.fh:
@@ -209,6 +210,54 @@ def state_path():
     return state_dir() / "state.json"
 
 
+PRIVATE_DIR_MODE = 0o700
+PRIVATE_FILE_MODE = 0o600
+
+
+def _chmod_best_effort(path, mode):
+    try:
+        os.chmod(path, mode)
+    except OSError:
+        pass
+
+
+def ensure_private_dir(path):
+    """Create (if needed) a directory and force it to 0700."""
+    path = Path(path)
+    path.mkdir(parents=True, exist_ok=True, mode=PRIVATE_DIR_MODE)
+    _chmod_best_effort(path, PRIVATE_DIR_MODE)
+    return path
+
+
+def harden_state_tree(root=None):
+    """One-time correction of an existing state tree: dirs 0700, files 0600.
+
+    Idempotent; called on startup so an older, world-readable state dir/log
+    tree is narrowed before new artifacts are written into it.
+    """
+    base = Path(root) if root is not None else state_dir()
+    if not base.is_dir():
+        return
+    _chmod_best_effort(base, PRIVATE_DIR_MODE)
+    for dirpath, dirnames, filenames in os.walk(base):
+        for name in dirnames:
+            _chmod_best_effort(os.path.join(dirpath, name), PRIVATE_DIR_MODE)
+        for name in filenames:
+            _chmod_best_effort(os.path.join(dirpath, name), PRIVATE_FILE_MODE)
+
+
+def write_private_file(path, text, private_parent=False):
+    """Write text to path with mode 0600; optionally force the parent dir 0700."""
+    path = Path(path)
+    if private_parent:
+        ensure_private_dir(path.parent)
+    else:
+        path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(text, encoding="utf-8")
+    _chmod_best_effort(path, PRIVATE_FILE_MODE)
+    return path
+
+
 def new_state():
     return {
         "schema": SCHEMA,
@@ -238,15 +287,21 @@ def load_state():
 
 
 def save_state(state):
-    directory = state_dir()
-    directory.mkdir(parents=True, exist_ok=True)
+    directory = ensure_private_dir(state_dir())
     tmp = directory / (".state.json.tmp.%d" % os.getpid())
     payload = json.dumps(state, indent=2, sort_keys=True) + "\n"
-    with open(tmp, "w", encoding="utf-8") as fh:
-        fh.write(payload)
-        fh.flush()
-        os.fsync(fh.fileno())
+    fd = os.open(str(tmp), os.O_WRONLY | os.O_CREAT | os.O_TRUNC, PRIVATE_FILE_MODE)
+    try:
+        os.fchmod(fd, PRIVATE_FILE_MODE)
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            fh.write(payload)
+            fh.flush()
+            os.fsync(fh.fileno())
+    except Exception:
+        _chmod_best_effort(tmp, PRIVATE_FILE_MODE)
+        raise
     os.replace(tmp, state_path())
+    _chmod_best_effort(state_path(), PRIVATE_FILE_MODE)
 
 
 class StateLock:
@@ -257,8 +312,9 @@ class StateLock:
         self.path = state_dir() / "pixner.lock"
 
     def __enter__(self):
-        self.path.parent.mkdir(parents=True, exist_ok=True)
+        ensure_private_dir(self.path.parent)
         self.fh = open(self.path, "a+", encoding="utf-8")
+        _chmod_best_effort(self.path, PRIVATE_FILE_MODE)
         try:
             fcntl.flock(self.fh.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
         except OSError:
@@ -378,23 +434,54 @@ def forward_present(adb, port):
 # device queries
 # ---------------------------------------------------------------------------
 USERINFO_RE = re.compile(r"UserInfo\{(\d+):([^:}]*):([^}]*)\}")
+# Explicit ephemeral markers only: tri-state (True / False / None=unknown).
+# Note the substring trap: "isEphemeral=false" contains "ephemeral" but is a
+# false marker, never true.
+EPHEMERAL_TRUE_RE = re.compile(
+    r"(?<![A-Za-z0-9_])FLAG_EPHEMERAL[A-Z0-9_]*"
+    r"|(?<![A-Za-z0-9_])is_?ephemeral\s*[:=]\s*(?:true|1)(?![A-Za-z0-9_])",
+    re.I,
+)
+EPHEMERAL_FALSE_RE = re.compile(
+    r"(?<![A-Za-z0-9_])is_?ephemeral\s*[:=]\s*(?:false|0)(?![A-Za-z0-9_])",
+    re.I,
+)
+
+
+def classify_ephemeral_text(text):
+    """Return True / False / None (unknown) from explicit ephemeral markers."""
+    if not text:
+        return None
+    if EPHEMERAL_TRUE_RE.search(text):
+        return True
+    if EPHEMERAL_FALSE_RE.search(text):
+        return False
+    return None
 
 
 def parse_users(text):
-    """Parse UserInfo records from cmd user list -v / dumpsys user / pm list users."""
+    """Parse UserInfo records from cmd user list -v / dumpsys user / pm list users.
+
+    ``ephemeral`` is tri-state: True (explicit ephemeral marker), False
+    (explicit persistent marker) or None (no marker => unknown; callers must
+    fail closed, never assume persistent).
+    """
     users = {}
     for line in (text or "").splitlines():
         for match in USERINFO_RE.finditer(line):
             uid = int(match.group(1))
-            rec = users.setdefault(uid, {"id": uid, "name": "", "flags": "", "is_guest": False, "ephemeral": False})
+            rec = users.setdefault(uid, {"id": uid, "name": "", "flags": "", "is_guest": False, "ephemeral": None})
             if match.group(2) and not rec["name"]:
                 rec["name"] = match.group(2)
             if match.group(3) and not rec["flags"]:
                 rec["flags"] = match.group(3)
             if "GUEST" in line:
                 rec["is_guest"] = True
-            if re.search(r"ephemeral", line, re.I):
+            marker = classify_ephemeral_text(line)
+            if marker is True:
                 rec["ephemeral"] = True
+            elif marker is False and rec["ephemeral"] is None:
+                rec["ephemeral"] = False
     for rec in users.values():
         if re.match(r"^guest(\s|$)", rec["name"] or "", re.I):
             rec["is_guest"] = True
@@ -1078,8 +1165,12 @@ def _validate_guest_id(users, gid):
     rec = users.get(int(gid))
     if rec is None:
         raise PixelError("user id %s does not exist in the live user list" % gid)
-    if rec.get("ephemeral"):
-        return "user %s looks ephemeral (flags hint ephemeral)" % gid
+    ephemeral = rec.get("ephemeral")
+    if ephemeral is not False:
+        if ephemeral is True:
+            return "user %s is ephemeral (FLAG_EPHEMERAL / explicit ephemeral marker)" % gid
+        return ("user %s: ephemeral status is unknown (no explicit persistent marker); "
+                "refusing to trust it as a persistent Guest" % gid)
     if not rec.get("is_guest"):
         return "user %s is not a GUEST-type user (name=%r flags=%r)" % (gid, rec.get("name"), rec.get("flags"))
     return None
@@ -1134,7 +1225,16 @@ def run_profile_resolve(ctx):
     ]
     low = combined.lower()
     if proc.returncode != 0 or gid is None:
-        if any(word in low for word in ("ephemeral", "ambiguous", "failed to create", "could not read", "limit")):
+        if any(word in low for word in ("ephemeral", "ambiguous")):
+            # Fail closed: an ephemeral / ambiguous / unknown-ephemeral guest is
+            # a hard failure (exit 1), never an owner-action pause (exit 2).
+            raise PixelError(
+                "setup-guest.sh refused to resolve a persistent Guest (exit %s): %s. "
+                "No profile was removed or created; inspect `cmd user list -v` / `dumpsys user` on the "
+                "owner profile, record the output, and report to the owner before retrying."
+                % (proc.returncode, combined.strip()[-300:])
+            )
+        if any(word in low for word in ("failed to create", "could not read", "limit")):
             return ("manual", "setup-guest.sh did not resolve a persistent Guest id (see output above)", [
                 "Inspect `pm list users` / `dumpsys user` (never remove users).",
                 "A Guest created through the phone UI is ephemeral (it can vanish and change id); only "
@@ -1145,6 +1245,12 @@ def run_profile_resolve(ctx):
     users = fetch_users(ctx.adb)
     problem = _validate_guest_id(users, gid)
     if problem:
+        if "ephemeral" in problem.lower():
+            raise PixelError(
+                "setup-guest.sh reported GUEST_ID=%s but live validation says: %s; refusing to continue "
+                "(nothing was removed). Inspect `cmd user list -v` / `dumpsys user` and report to the owner."
+                % (gid, problem)
+            )
         return ("manual", "setup-guest.sh reported GUEST_ID=%s but live validation says: %s" % (gid, problem), [
             "Live user record for %s: %s" % (gid, users.get(gid)),
             "Do not remove users; re-check with scripts/setup-guest.sh from the owner profile.",
@@ -1584,6 +1690,17 @@ def check_charge_limit(ctx):
     return _charge_users_ok(ctx, users)
 
 
+def charge_behavior_ok(foreground_ok, ac, policy, pct):
+    """Behavioral proof for the charge limit (keys read back 0/1 is not proof).
+
+    Succeeds only when the target user is in the foreground, the phone is on
+    AC, and dumpsys battery reports the limit policy (``Charging policy: 2``).
+    ``pct`` is the battery level; it is informational here (the caller uses it
+    to tell "still charging up to 80%" apart from a calibration charge).
+    """
+    return bool(foreground_ok) and bool(ac) and policy == 2
+
+
 def run_charge_limit(ctx):
     env = os.environ.copy()
     if ctx.adb:
@@ -1606,6 +1723,11 @@ def run_charge_limit(ctx):
     if not ok:
         raise PixelError("charge-limit postcondition not met: " + detail)
 
+    target = ctx.target_user()
+    cur = current_user(ctx.adb)
+    foreground_ok = target is not None and cur == int(target)
+    profile_name = "owner profile (user 0)" if ctx.profile == "owner" else "Guest profile (user %s)" % target
+
     battery = {}
     deadline = time.time() + 30
     while True:
@@ -1613,14 +1735,39 @@ def run_charge_limit(ctx):
         if battery.get("policy") == 2 or not battery.get("ac") or time.time() >= deadline:
             break
         time.sleep(2)
-    if battery.get("policy") == 2:
-        return ("done", "charge limit set for %s; battery level=%s policy=2 status=%s" % (users, battery.get("level"), battery.get("status")))
-    if battery.get("ac"):
-        msg = ("charge limit keys set for %s; WARNING battery still transitioning (level=%s policy=%s status=%s) — "
-               "it charges up to 80%% first; re-check later" % (users, battery.get("level"), battery.get("policy"), battery.get("status")))
-        log(msg)
-        return ("done", msg)
-    return ("done", "charge limit keys set for %s; not on AC (level=%s policy=%s)" % (users, battery.get("level"), battery.get("policy")))
+    ac = bool(battery.get("ac"))
+    policy = battery.get("policy")
+    level = battery.get("level")
+    status = battery.get("status")
+
+    if charge_behavior_ok(foreground_ok, ac, policy, level):
+        return ("done", "charge limit in effect for %s: target user %s foreground, AC powered, battery level=%s policy=2 status=%s" % (
+            users, target, level, status))
+
+    steps = [
+        "Keep the phone plugged in to AC (the limit engages only while charging on AC).",
+        "Bring the %s to the foreground and leave it there." % profile_name,
+        "Leave it on AC until the battery reaches 80%%; rerun: " + ctx.rerun_command(),
+    ]
+    if not foreground_ok:
+        detail = ("charge-limit keys read back 0/1 for %s, but behavior is not proven: target user %s is not in the "
+                  "foreground (current user %s) — charging follows the foreground profile's copy" % (users, target, cur))
+        return ("manual", detail, steps)
+    if not ac:
+        detail = ("charge-limit keys read back 0/1 for %s, but the phone is not on AC (level=%s policy=%s); "
+                  "the limit only takes effect while charging on AC" % (users, level, policy))
+        return ("manual", detail, steps)
+    if level is not None and level < 80:
+        detail = ("charge-limit keys read back 0/1 for %s, but the battery is at %s%% (policy=%s, not 2 yet); "
+                  "it charges up to 80%% first — leave it on AC until >=80%%, then rerun" % (users, level, policy))
+        return ("manual", detail, steps)
+    detail = ("charge-limit keys read back 0/1 for %s and battery level=%s%% is on AC, but Charging policy is %s "
+              "(not 2) after the 30s grace window. A periodic full calibration charge (roughly every 10th cycle) "
+              "can cause this; leave it on AC with the %s foreground, re-check in a few minutes, and rerun "
+              "verify. If policy stays non-2 past 80%% with the target foreground, report it rather than "
+              "rewriting the keys." % (users, level, policy, profile_name))
+    log(detail)
+    return ("manual", detail, steps)
 
 
 # ---------------------------------------------------------------------------
@@ -1759,6 +1906,13 @@ def cmd_setup(args):
         log.open(log_path)
         log("pixner setup profile=%s log=%s" % (args.profile, log_path))
         state = load_state()
+        phases = state.get("phases") or {}
+        all_phases_done = all(
+            (phases.get(name) or {}).get("status") == "done" for name in PHASES
+        )
+        if not all_phases_done:
+            log("setup takes roughly 20-30 minutes, most of it waiting on the phone; "
+                "it stops and prints exactly what to tap when it needs you")
         state["profile_mode"] = args.profile
         state["last_error"] = None
         ctx = Ctx(args, state, args.profile)
@@ -1982,8 +2136,10 @@ def cmd_doctor(args):
             users = fetch_users(adb)
             for uid in sorted(users):
                 rec = users[uid]
+                eph = rec.get("ephemeral")
+                eph_text = "unknown" if eph is None else ("true" if eph is True else "false")
                 add("user %s: name=%r guest=%s ephemeral=%s flags=%r" % (
-                    uid, rec.get("name"), rec.get("is_guest"), rec.get("ephemeral"), (rec.get("flags") or "")[:60]))
+                    uid, rec.get("name"), rec.get("is_guest"), eph_text, (rec.get("flags") or "")[:60]))
             targets = sorted(set([0] + [uid for uid, rec in users.items() if rec.get("is_guest")]))
             for uid in targets:
                 info = dumpsys_pkg_user(adb, uid)
@@ -2024,9 +2180,12 @@ def cmd_doctor(args):
     sys.stdout.write(text)
     sys.stdout.flush()
     if args.out is not None:
-        path = Path(os.path.expanduser(args.out)) if args.out else state_dir() / ("doctor-%s.txt" % stamp())
-        path.parent.mkdir(parents=True, exist_ok=True)
-        path.write_text(text, encoding="utf-8")
+        if args.out:
+            path = Path(os.path.expanduser(args.out))
+            write_private_file(path, text, private_parent=False)
+        else:
+            path = state_dir() / ("doctor-%s.txt" % stamp())
+            write_private_file(path, text, private_parent=True)
         print("doctor: written to %s" % path, file=sys.stderr)
     return 0
 
@@ -2073,6 +2232,119 @@ def _deploy_guest_id(adb):
     return guests[0] if len(guests) == 1 else None
 
 
+TAR_EXCLUDES = ("._*", ".git", ".env", ".env.*")
+ENV_IGNORE_PATTERNS = (".env", ".env.*")
+
+
+def deploy_tar_argv(src):
+    """Tar argv for the deploy stream: no resource forks, VCS, or dotenv files."""
+    argv = ["tar"]
+    for pattern in TAR_EXCLUDES:
+        argv += ["--exclude", pattern]
+    argv += ["-czf", "-", "-C", str(src), "."]
+    return argv
+
+
+def _normalize_ignore_pattern(pattern):
+    pattern = pattern.strip()
+    while pattern.startswith("./"):
+        pattern = pattern[2:]
+    pattern = pattern.lstrip("/")
+    if pattern.startswith("**/"):
+        pattern = pattern[3:]
+    return pattern
+
+
+def dockerignore_env_missing(text):
+    """Return the required dotenv ignore patterns missing from .dockerignore text.
+
+    Both ``.env`` and ``.env.*`` must be excluded; a later ``!`` negation that
+    re-includes either one makes the exclusion ineffective for that pattern.
+    """
+    covered = set()
+    negated = set()
+    for raw in (text or "").splitlines():
+        line = raw.strip()
+        if not line or line.startswith("#"):
+            continue
+        is_negation = line.startswith("!")
+        pattern = _normalize_ignore_pattern(line[1:] if is_negation else line)
+        if is_negation:
+            if pattern == ".env":
+                negated.add(".env")
+            elif pattern == ".env.*" or pattern == ".env*" or pattern.startswith(".env."):
+                negated.add(".env.*")
+            if pattern == ".env*":
+                negated.add(".env")
+            continue
+        if pattern in (".env", ".env*"):
+            covered.add(".env")
+        if pattern in (".env.*", ".env*"):
+            covered.add(".env.*")
+    return [pat for pat in ENV_IGNORE_PATTERNS if pat not in covered or pat in negated]
+
+
+def check_env_dockerignore(src, has_env):
+    """Gate before build: when .env exists, the build context must exclude it.
+
+    Returns None when the deploy may proceed, or a PixelError-ready message
+    with instructions. No file contents are ever read or printed.
+    """
+    if not has_env:
+        return None
+    path = Path(src) / ".dockerignore"
+    if not path.is_file():
+        return (
+            "deploy: %s/.env exists but %s is missing; Docker would send .env values into the "
+            "build context. Create .dockerignore in the app directory containing the lines "
+            "`.env` and `.env.*` (and never COPY .env into the image), then rerun."
+            % (src, path)
+        )
+    try:
+        text = path.read_text(encoding="utf-8", errors="replace")
+    except OSError as exc:
+        return "deploy: could not read %s (%s); refusing to build with a .env present" % (path, exc)
+    missing = dockerignore_env_missing(text)
+    if missing:
+        return (
+            "deploy: %s exists but does not effectively exclude %s from the build context "
+            "(a .env file is present); add those lines to %s (and never COPY .env into the "
+            "image), then rerun." % (path, " and ".join("`%s`" % p for p in missing), path)
+        )
+    return None
+
+
+def deploy_env_chmod_cmd(name):
+    """Remote command: chmod 600 the deployed .env and print its mode."""
+    return 'chmod 600 "$HOME/apps/%s/.env" && stat -c %%a "$HOME/apps/%s/.env"' % (name, name)
+
+
+def env_mode_from_stat(stdout):
+    lines = [line.strip() for line in (stdout or "").splitlines() if line.strip()]
+    return lines[-1] if lines else ""
+
+
+def env_mode_ok(rc, stdout):
+    return rc == 0 and env_mode_from_stat(stdout) == "600"
+
+
+def docker_env_file_flag(has_env, name):
+    if not has_env:
+        return ""
+    return ' --env-file "$HOME/apps/%s/.env"' % name
+
+
+def bare_docker_script(name, image, port, cport, has_env):
+    """Remote script for a bare-Dockerfile deploy (passes --env-file when .env exists)."""
+    return (
+        'set -e\ncd "$HOME/apps/%s"\n'
+        "docker build -t %s .\n"
+        "docker rm -f %s >/dev/null 2>&1 || true\n"
+        "docker run -d --name %s --restart unless-stopped%s -p %d:%d %s\n"
+        % (name, image, name, name, docker_env_file_flag(has_env, name), port, cport, image)
+    )
+
+
 def _validate_deploy_args(args):
     """Local-only validation (no device/ssh access), so bad input fails fast."""
     src = Path(os.path.expanduser(args.dir)).resolve()
@@ -2090,6 +2362,9 @@ def _validate_deploy_args(args):
     port = int(args.port)
     if not (1024 <= port <= 65535):
         raise PixelError("--port %d invalid: Terminal Port control rejects ports below 1024 (and >65535)" % port)
+    env_problem = check_env_dockerignore(src, (src / ".env").is_file())
+    if env_problem:
+        raise PixelError(env_problem)
     if not compose and args.container_port is None:
         raise PixelError("no docker-compose.yml in --dir: --container-port is required to publish <port>:<container-port>")
     cport = int(args.container_port) if args.container_port is not None else None
@@ -2123,10 +2398,9 @@ def _deploy_locked(args):
     # 1. stream the source tree (serialisation-safe, no resource forks or .env)
     tar_env = os.environ.copy()
     tar_env["COPYFILE_DISABLE"] = "1"
-    tar_proc = run_bytes(
-        ["tar", "--exclude", "._*", "--exclude", ".git", "--exclude", ".env", "-czf", "-", "-C", str(src), "."],
-        timeout=180, env=tar_env,
-    )
+    local_env = src / ".env"
+    has_env = local_env.is_file()
+    tar_proc = run_bytes(deploy_tar_argv(src), timeout=180, env=tar_env)
     if tar_proc.returncode != 0 or not tar_proc.stdout:
         raise PixelError("tar failed: %s" % (tar_proc.stderr or b"").decode("utf-8", "replace")[-200:])
     ssh_exec(key, "true", timeout=20)  # primes known_hosts / handles a stale entry
@@ -2151,12 +2425,18 @@ def _deploy_locked(args):
                 fname, digest[:12], (remote_hashes.get(fname) or "missing")[:12]))
 
     # 3. .env: transfer if present (never read/print values), otherwise instruct
-    local_env = src / ".env"
-    if local_env.is_file():
+    if has_env:
         if not scp_to(key, local_env, "%s/.env" % remote_dir):
             raise PixelError("could not copy .env to the VM (its values were never read or printed)")
-        log("deploy: transferred .env (contents not inspected/printed)")
-        env_note = "transferred .env (values not inspected)"
+        mode_proc = ssh_exec(key, deploy_env_chmod_cmd(name), timeout=30)
+        if not env_mode_ok(mode_proc.returncode, mode_proc.stdout):
+            raise PixelError(
+                "could not set/verify .env permissions on the VM (expected mode 600, chmod+stat exit %s, got %r); "
+                "refusing to continue. Its values were never read or printed."
+                % (mode_proc.returncode, env_mode_from_stat(mode_proc.stdout) or "no mode output")
+            )
+        log("deploy: transferred .env and verified mode 600 (contents not inspected/printed)")
+        env_note = "transferred .env, mode 600 verified (values not inspected)"
     else:
         env_note = "no .env in source dir; no env values invented"
         print("deploy: no .env found in %s — nothing was invented on the VM." % src)
@@ -2181,13 +2461,7 @@ def _deploy_locked(args):
         rollback = "ssh -p %d -i %s %s 'cd ~/apps/%s && docker compose down'" % (SSH_PORT, key, SSH_TARGET, name)
     else:
         image = "pixner/%s" % name
-        script = (
-            'set -e\ncd "$HOME/apps/%s"\n'
-            "docker build -t %s .\n"
-            "docker rm -f %s >/dev/null 2>&1 || true\n"
-            "docker run -d --name %s --restart unless-stopped -p %d:%d %s\n"
-            % (name, image, name, name, port, cport, image)
-        )
+        script = bare_docker_script(name, image, port, cport, has_env)
         res = remote_long_run(key, job, script, timeout=900)
         tail = (res.get("log") or "").strip()
         log("deploy: docker build/run output (tail):\n" + "\n".join(tail.splitlines()[-20:]))
@@ -2242,7 +2516,7 @@ def _deploy_locked(args):
 
     evidence = [
         "deploy: name=%s dir=%s mode=%s port=%d%s" % (name, src.name, mode, port, (" container_port=%d" % cport) if cport is not None else ""),
-        "deploy: synced to %s via tar (excl ._* .git .env); sha256 verified for %s" % (remote_dir, ", ".join(check_files)),
+        "deploy: synced to %s via tar (excl ._* .git .env .env.*); sha256 verified for %s" % (remote_dir, ", ".join(check_files)),
         "deploy: .env: %s" % env_note,
         "deploy: started (%s)" % ("docker compose up -d --build" if compose else "docker build + docker run -d --restart unless-stopped"),
         "deploy: adb forward tcp:%d -> tcp:%d active" % (port, port),
@@ -2347,8 +2621,11 @@ def build_parser():
 
 
 def main(argv=None):
+    os.umask(0o077)
     parser = build_parser()
     args = parser.parse_args(argv)
+    if not (args.cmd == "setup" and getattr(args, "dry_run", False)):
+        harden_state_tree(state_dir())
     try:
         return int(args.func(args) or 0)
     except PixelError as exc:

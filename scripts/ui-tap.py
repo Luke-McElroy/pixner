@@ -26,9 +26,11 @@ Exit codes:
                  3 = tap happened but --expect-text was never satisfied.
 
 Failure dumps (dump/pull failure or a failed --expect-text assertion) are
-saved under ${PIXNER_STATE_DIR:-~/.local/state/pixner}/ui-failures/
-(PIXEL_VPS_STATE_DIR / the old ~/.local/state/pixel-vps dir are still used as
-fallbacks; see state_dir()).
+saved under ${PIXNER_STATE_DIR:-~/.local/state/pixner}/ui-failures/ with mode
+0600 in a 0700 directory (PIXEL_VPS_STATE_DIR / the old
+~/.local/state/pixel-vps dir are still used as fallbacks; see state_dir()).
+The on-device XML dump is written to /data/local/tmp/pixner-ui-<pid>.xml (not
+/sdcard) and removed in a finally path on success and failure.
 
 Privacy: the device serial is never printed. adb is resolved locally
 ($ADB, PATH, common install locations — same order as find-adb.sh) and every
@@ -50,8 +52,11 @@ import time
 import xml.etree.ElementTree as ET
 from datetime import datetime, timezone
 
-DUMP_PATH = "/sdcard/ui.xml"
+DUMP_DIR = "/data/local/tmp"
+DUMP_PREFIX = "pixner-ui-"
 ADB_TIMEOUT = 20
+PRIVATE_DIR_MODE = 0o700
+PRIVATE_FILE_MODE = 0o600
 DUMP_TIMEOUT = 45
 KNOWN_ADB_LOCATIONS = (
     "~/Library/Android/sdk/platform-tools/adb",
@@ -126,18 +131,53 @@ def state_dir():
     return new_dir
 
 
-def save_failure(content):
-    """Persist a failure dump under <state>/ui-failures/<timestamp>.xml."""
-    directory = os.path.join(state_dir(), "ui-failures")
+def _chmod_best_effort(path, mode):
     try:
-        os.makedirs(directory, exist_ok=True)
+        os.chmod(path, mode)
+    except OSError:
+        pass
+
+
+def harden_state_tree(root=None):
+    """One-time correction of an existing state tree: dirs 0700, files 0600."""
+    base = os.path.abspath(os.path.expanduser(root if root is not None else state_dir()))
+    if not os.path.isdir(base):
+        return
+    _chmod_best_effort(base, PRIVATE_DIR_MODE)
+    for dirpath, dirnames, filenames in os.walk(base):
+        for name in dirnames:
+            _chmod_best_effort(os.path.join(dirpath, name), PRIVATE_DIR_MODE)
+        for name in filenames:
+            _chmod_best_effort(os.path.join(dirpath, name), PRIVATE_FILE_MODE)
+
+
+def save_failure(content):
+    """Persist a failure dump under <state>/ui-failures/<timestamp>.xml (0600)."""
+    root = os.path.abspath(os.path.expanduser(state_dir()))
+    directory = os.path.join(root, "ui-failures")
+    try:
+        for target in (root, directory):
+            os.makedirs(target, mode=PRIVATE_DIR_MODE, exist_ok=True)
+            _chmod_best_effort(target, PRIVATE_DIR_MODE)
         stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%S.%fZ")
         path = os.path.join(directory, stamp + ".xml")
-        with open(path, "w", encoding="utf-8", errors="replace") as fh:
-            fh.write(content or "")
+        fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, PRIVATE_FILE_MODE)
+        try:
+            os.fchmod(fd, PRIVATE_FILE_MODE)
+            with os.fdopen(fd, "w", encoding="utf-8", errors="replace") as fh:
+                fh.write(content or "")
+        except Exception:
+            _chmod_best_effort(path, PRIVATE_FILE_MODE)
+            raise
+        _chmod_best_effort(path, PRIVATE_FILE_MODE)
         return path
     except OSError as exc:
         raise UiTapError("could not save failure dump: %s" % exc)
+
+
+def dump_path():
+    """Per-process on-device dump path (world-shared /sdcard is never used)."""
+    return "%s/%s%d.xml" % (DUMP_DIR, DUMP_PREFIX, os.getpid())
 
 
 # --------------------------------------------------------------------------
@@ -146,33 +186,42 @@ def save_failure(content):
 def dump_ui(adb, user=None):
     """Dump the current UI hierarchy and return the XML text.
 
-    Runs `uiautomator dump [--user N] /sdcard/ui.xml` then `adb exec-out cat`.
-    Older builds reject --user on uiautomator; that falls back once to a plain
-    dump. Any failure saves what we saw under ui-failures/ and raises.
+    Runs `uiautomator dump [--user N] /data/local/tmp/pixner-ui-<pid>.xml` then
+    `adb exec-out cat`. Older builds reject --user on uiautomator; that falls
+    back once to a plain dump. The device-side XML file is removed in a finally
+    path on success and failure. Any failure saves what we saw under the
+    private ui-failures/ dir and raises.
     """
-    base = ["shell", "uiautomator", "dump"]
-    args = list(base)
-    if user is not None:
-        args += ["--user", str(user)]
-    args.append(DUMP_PATH)
-    proc = run_adb(adb, args, timeout=DUMP_TIMEOUT)
-    combined = (proc.stdout or "") + (proc.stderr or "")
-    if user is not None and "dumped" not in combined.lower():
-        if re.search(r"unknown|usage|unrecogni[sz]ed|bad option|invalid option", combined, re.I):
-            proc = run_adb(adb, base + [DUMP_PATH], timeout=DUMP_TIMEOUT)
-            combined = (proc.stdout or "") + (proc.stderr or "")
-    if "dumped" not in combined.lower():
-        path = save_failure("uiautomator dump failed:\n" + combined)
-        raise UiTapError(
-            "uiautomator dump failed (%s): %s"
-            % ((combined.strip() or "exit %s" % proc.returncode)[:160], path)
-        )
-    pull = run_adb(adb, ["exec-out", "cat", DUMP_PATH], timeout=DUMP_TIMEOUT)
-    xml = pull.stdout or ""
-    if pull.returncode != 0 or "<hierarchy" not in xml:
-        path = save_failure(xml + "\n" + (pull.stderr or ""))
-        raise UiTapError("could not read %s from the device (saved: %s)" % (DUMP_PATH, path))
-    return xml
+    device_path = dump_path()
+    try:
+        base = ["shell", "uiautomator", "dump"]
+        args = list(base)
+        if user is not None:
+            args += ["--user", str(user)]
+        args.append(device_path)
+        proc = run_adb(adb, args, timeout=DUMP_TIMEOUT)
+        combined = (proc.stdout or "") + (proc.stderr or "")
+        if user is not None and "dumped" not in combined.lower():
+            if re.search(r"unknown|usage|unrecogni[sz]ed|bad option|invalid option", combined, re.I):
+                proc = run_adb(adb, base + [device_path], timeout=DUMP_TIMEOUT)
+                combined = (proc.stdout or "") + (proc.stderr or "")
+        if "dumped" not in combined.lower():
+            saved = save_failure("uiautomator dump failed:\n" + combined)
+            raise UiTapError(
+                "uiautomator dump failed (%s): %s"
+                % ((combined.strip() or "exit %s" % proc.returncode)[:160], saved)
+            )
+        pull = run_adb(adb, ["exec-out", "cat", device_path], timeout=DUMP_TIMEOUT)
+        xml = pull.stdout or ""
+        if pull.returncode != 0 or "<hierarchy" not in xml:
+            saved = save_failure(xml + "\n" + (pull.stderr or ""))
+            raise UiTapError("could not read %s from the device (saved: %s)" % (device_path, saved))
+        return xml
+    finally:
+        try:
+            run_adb(adb, ["shell", "rm", "-f", device_path], timeout=ADB_TIMEOUT)
+        except Exception:
+            pass
 
 
 def _parse_bounds(text):
@@ -406,8 +455,10 @@ def build_parser():
 
 
 def main(argv=None):
+    os.umask(0o077)
     parser = build_parser()
     args = parser.parse_args(argv)
+    harden_state_tree(state_dir())
     try:
         adb = find_adb(args.adb)
         if args.cmd == "dump":

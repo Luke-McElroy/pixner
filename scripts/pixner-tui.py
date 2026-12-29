@@ -22,6 +22,7 @@ Stdlib only; Python >= 3.9.
 from __future__ import annotations
 
 import argparse
+import os
 import re
 import shlex
 import subprocess
@@ -49,6 +50,38 @@ MIN_COLS = 54
 # container name or hash than to ever draw a device serial.
 SERIAL_TOKEN_RE = re.compile(r"(?<![A-Za-z0-9])[A-Za-z0-9]{16}(?![A-Za-z0-9])")
 REDACTED = "[redacted]"
+
+# Plain-language meaning of the orchestrator's exit codes; the numeric code is
+# always shown alongside the words.
+EXIT_WORDS = {
+    0: "finished",
+    1: "failed",
+    2: "paused — it needs you on the phone (see the OWNER ACTION steps above)",
+    127: "could not start (command not found)",
+    130: "interrupted",
+}
+UNKNOWN_EXIT_WORD = "finished with an unexpected exit code"
+
+
+def exit_words(rc) -> str:
+    """Return the plain-language meaning for an exit code (None is treated as 1)."""
+    if rc is None:
+        rc = 1
+    try:
+        code = int(rc)
+    except (TypeError, ValueError):
+        return UNKNOWN_EXIT_WORD
+    return EXIT_WORDS.get(code, UNKNOWN_EXIT_WORD)
+
+
+def exit_code(rc) -> int:
+    """Numeric exit code to display (None is treated as 1)."""
+    if rc is None:
+        return 1
+    try:
+        return int(rc)
+    except (TypeError, ValueError):
+        return 1
 
 # Whitelisted shapes for the two free-form doctor fields we keep.
 SAFE_USER_RE = re.compile(r"^[A-Za-z0-9_.-]{1,32}$")
@@ -269,7 +302,7 @@ def _run_child_text(cmd) -> int:
     except OSError as exc:
         print("Could not start: %s" % exc)
         rc = 127
-    print("Done (exit %d)." % rc)
+    print("Done (exit %d) — %s." % (exit_code(rc), exit_words(rc)))
     return rc
 
 
@@ -546,7 +579,7 @@ class Tui:
                 print("Could not start: %s" % exc)
                 rc = 127
             print("")
-            print("Done (exit %d). Press Enter to continue." % rc, flush=True)
+            print("Done (exit %d) — %s. Press Enter to continue." % (exit_code(rc), exit_words(rc)), flush=True)
             try:
                 input()
             except (EOFError, KeyboardInterrupt):
@@ -569,10 +602,7 @@ class Tui:
                 self.message = str(exc)
                 return
         rc = self._run_child(cmd)
-        if rc == 0:
-            self.message = "Last command finished (exit 0)."
-        else:
-            self.message = "Last command finished (exit %d)." % rc
+        self.message = "Last command: %s (exit %d)." % (exit_words(rc), exit_code(rc))
 
     def _select(self, index: int) -> bool:
         """Run the menu item at index. Returns False when the UI should exit."""
@@ -685,6 +715,7 @@ def _build_parser() -> argparse.ArgumentParser:
 
 
 def main(argv=None) -> int:
+    os.umask(0o077)
     args = _build_parser().parse_args(argv)
     interactive = (
         curses is not None
