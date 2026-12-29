@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""pixel-vps.py — resumable orchestrator for turning a Pixel (Android Linux
+"""pixner.py — resumable orchestrator for turning a Pixel (Android Linux
 Terminal) into a private Docker server over adb + SSH.
 
 Subcommands
@@ -15,11 +15,12 @@ Design notes
   * Every setup phase has a read-only postcondition check; a rerun skips a
     phase only if that postcondition still verifies. Phases that need the
     owner end in status "manual" and the run exits 2.
-  * State lives in ${PIXEL_VPS_STATE_DIR:-~/.local/state/pixel-vps}/state.json
+  * State lives in ${PIXNER_STATE_DIR:-~/.local/state/pixner}/state.json
+    (PIXEL_VPS_STATE_DIR is still honoured as a legacy alias; see state_dir())
     and is written atomically (tmp + rename). Schema v1 fields: schema,
     profile_mode, target_user_id, guest_id, key_path, phases, last_error
     (plus an optional additive "deploy" record: name/port/dir basename only).
-  * setup/deploy take a non-blocking fcntl.flock on <state>/pixel-vps.lock.
+  * setup/deploy take a non-blocking fcntl.flock on <state>/pixner.lock.
   * --dry-run makes no adb/ssh calls and writes no state or log files.
   * Safety: no user is ever removed or switched, Terminal is never
     force-stopped, serials are never printed or stored (adb output is reduced
@@ -189,8 +190,19 @@ def run_bytes(argv, timeout=120, input=None, env=None):
 # state / lock
 # ---------------------------------------------------------------------------
 def state_dir():
-    base = os.environ.get("PIXEL_VPS_STATE_DIR") or "~/.local/state/pixel-vps"
-    return Path(os.path.expanduser(base))
+    # PIXNER_STATE_DIR is primary; PIXEL_VPS_STATE_DIR is kept as a
+    # backward-compatible alias for pre-rename setups.
+    base = os.environ.get("PIXNER_STATE_DIR") or os.environ.get("PIXEL_VPS_STATE_DIR")
+    if base:
+        return Path(os.path.expanduser(base))
+    new_dir = Path(os.path.expanduser("~/.local/state/pixner"))
+    # One-time migration fallback: if the new state dir has no state.json yet
+    # but the pre-rename dir does, keep using the old dir so an in-flight
+    # setup resumes instead of starting over.
+    old_dir = Path(os.path.expanduser("~/.local/state/pixel-vps"))
+    if not (new_dir / "state.json").exists() and (old_dir / "state.json").exists():
+        return old_dir
+    return new_dir
 
 
 def state_path():
@@ -242,7 +254,7 @@ class StateLock:
 
     def __init__(self):
         self.fh = None
-        self.path = state_dir() / "pixel-vps.lock"
+        self.path = state_dir() / "pixner.lock"
 
     def __enter__(self):
         self.path.parent.mkdir(parents=True, exist_ok=True)
@@ -255,7 +267,7 @@ class StateLock:
             self.fh.close()
             self.fh = None
             raise PixelError(
-                "another pixel-vps setup/deploy is running (lock %s%s); wait for it to finish"
+                "another pixner setup/deploy is running (lock %s%s); wait for it to finish"
                 % (self.path, (": " + holder) if holder else "")
             )
         self.fh.seek(0)
@@ -463,7 +475,8 @@ def parse_battery(text):
 
 
 def offline_mode():
-    value = (os.environ.get("PIXEL_VPS_OFFLINE") or "").strip().lower()
+    # PIXNER_OFFLINE is primary; PIXEL_VPS_OFFLINE is kept as a legacy alias.
+    value = (os.environ.get("PIXNER_OFFLINE") or os.environ.get("PIXEL_VPS_OFFLINE") or "").strip().lower()
     return value not in ("", "0", "false", "no", "off")
 
 
@@ -474,12 +487,14 @@ def resolve_key_path():
     env = os.environ.get("SSH_KEY")
     if env:
         return os.path.expanduser(env)
-    primary = Path.home() / ".ssh" / "id_ed25519_pixel"
+    primary = Path.home() / ".ssh" / "id_ed25519_pixner"
     if primary.exists():
         return str(primary)
-    alt = Path.home() / ".ssh" / "id_ed25519_pixel6"
-    if alt.exists():
-        return str(alt)
+    # Pre-rename keys are still picked up so existing setups keep working.
+    for legacy in ("id_ed25519_pixel6", "id_ed25519_pixel"):
+        alt = Path.home() / ".ssh" / legacy
+        if alt.exists():
+            return str(alt)
     return str(primary)
 
 
@@ -562,7 +577,7 @@ def remote_long_run(key_path, name, script, timeout=900, poll=4):
     short ssh calls. Returns {"rc": int|None, "log": str, "timed_out": bool}.
     """
     safe = re.sub(r"[^a-zA-Z0-9_.-]", "_", name)
-    rdir = "$HOME/.pixel-vps"
+    rdir = "$HOME/.pixner"
     up = ssh_exec(key_path, "mkdir -p %s && cat > %s/%s.sh" % (rdir, rdir, safe), timeout=30, input=script)
     if up.returncode != 0:
         return {"rc": -1, "log": (up.stderr or up.stdout or "").strip(), "timed_out": False}
@@ -871,7 +886,7 @@ def ensure_keypair(key_path):
         key.parent.mkdir(parents=True, mode=0o700)
     created = False
     if not key.exists():
-        proc = run_cmd(["ssh-keygen", "-t", "ed25519", "-f", str(key), "-C", "pixel-vps", "-N", ""], timeout=30)
+        proc = run_cmd(["ssh-keygen", "-t", "ed25519", "-f", str(key), "-C", "pixner", "-N", ""], timeout=30)
         if proc.returncode != 0 or not key.exists():
             raise PixelError("ssh-keygen failed: %s" % (proc.stderr or proc.stdout or "").strip()[:200])
         created = True
@@ -919,7 +934,7 @@ class Ctx:
         return None
 
     def rerun_command(self):
-        cmd = "python3 scripts/pixel-vps.py setup --profile " + self.profile
+        cmd = "python3 scripts/pixner.py setup --profile " + self.profile
         if self.profile == "guest" and self.state.get("guest_id") is not None:
             cmd += " --guest-id %d" % int(self.state["guest_id"])
         if self.skip_ui:
@@ -1115,7 +1130,7 @@ def run_profile_resolve(ctx):
     common_manual = [
         "Confirm the phone is unlocked and currently in the owner profile.",
         "Never remove or delete any profile (Settings or pm remove-user): the Guest profile is the server.",
-        "Rerun: python3 scripts/pixel-vps.py setup --profile guest to resume.",
+        "Rerun: python3 scripts/pixner.py setup --profile guest to resume.",
     ]
     low = combined.lower()
     if proc.returncode != 0 or gid is None:
@@ -1141,7 +1156,7 @@ def run_profile_resolve(ctx):
         return ("manual", "Guest id changed from %s to %s" % (previous, gid), [
             "A different Guest id was recorded earlier (%s); the live persistent Guest is now %s." % (previous, gid),
             "Confirm this is expected (a recreated Guest is a new user with no keys, Docker or VM disk).",
-            "Rerun with: python3 scripts/pixel-vps.py setup --profile guest --guest-id %d" % gid,
+            "Rerun with: python3 scripts/pixner.py setup --profile guest --guest-id %d" % gid,
         ] + common_manual)
     ctx.state["guest_id"] = gid
     ctx.state["target_user_id"] = gid
@@ -1396,7 +1411,7 @@ def _typed_manual_lines(key):
         "echo Port 8022 | sudo tee /etc/ssh/sshd_config.d/8022.conf",
         "sudo sshd -t",
         "sudo systemctl restart ssh.service",
-        "Then rerun: python3 scripts/pixel-vps.py setup --profile guest (it continues over SSH).",
+        "Then rerun: python3 scripts/pixner.py setup --profile guest (it continues over SSH).",
         "Never tap 'Remove guest'.",
     ]
 
@@ -1498,7 +1513,7 @@ def check_docker(ctx):
         smoke = ssh_exec(key, "docker run --rm hello-world | head -2", timeout=120)
         if "Hello from Docker" not in (smoke.stdout or ""):
             return False, "docker hello-world smoke did not print 'Hello from Docker'"
-    return True, "docker CLI + daemon ok" + (" (hello-world skipped: PIXEL_VPS_OFFLINE)" if offline_mode() else "")
+    return True, "docker CLI + daemon ok" + (" (hello-world skipped: PIXNER_OFFLINE)" if offline_mode() else "")
 
 
 def run_docker(ctx):
@@ -1530,7 +1545,7 @@ def run_docker(ctx):
         raise PixelError("vm-install-docker.sh failed in the VM (exit %s): %s" % (res.get("rc"), tail[-300:]))
 
     if offline_mode():
-        log("docker: PIXEL_VPS_OFFLINE set — skipping the hello-world pull; verifying CLI + daemon only")
+        log("docker: PIXNER_OFFLINE set — skipping the hello-world pull; verifying CLI + daemon only")
     else:
         smoke = ssh_exec(key, "docker run --rm hello-world | head -2", timeout=150)
         if "Hello from Docker" not in (smoke.stdout or ""):
@@ -1730,7 +1745,7 @@ def run_setup_phases(ctx):
         log("rerun to resume: " + ctx.rerun_command())
         return 2
     if state["phases"].get("verify", {}).get("status") != "done":
-        log("setup finished but verify did not complete; inspect with: pixel-vps.py status")
+        log("setup finished but verify did not complete; inspect with: pixner.py status")
         return 1
     log("setup complete: all phases done and verify passed")
     return 0
@@ -1742,7 +1757,7 @@ def cmd_setup(args):
     with StateLock():
         log_path = state_dir() / "runs" / (stamp() + ".log")
         log.open(log_path)
-        log("pixel-vps setup profile=%s log=%s" % (args.profile, log_path))
+        log("pixner setup profile=%s log=%s" % (args.profile, log_path))
         state = load_state()
         state["profile_mode"] = args.profile
         state["last_error"] = None
@@ -1798,8 +1813,8 @@ DRY_PLAN = {
         "any failure -> phase=manual with remaining owner steps",
     ],
     "ssh-key": [
-        "resolve SSH_KEY env else ~/.ssh/id_ed25519_pixel (if present) else ~/.ssh/id_ed25519_pixel6 (if present) else ~/.ssh/id_ed25519_pixel",
-        "if missing: ssh-keygen -t ed25519 -f <key> -C pixel-vps -N ''  (never overwrites; key material never logged)",
+        "resolve SSH_KEY env else ~/.ssh/id_ed25519_pixner (if present) else ~/.ssh/id_ed25519_pixel6 (if present) else ~/.ssh/id_ed25519_pixel (if present) else ~/.ssh/id_ed25519_pixner (generated)",
+        "if missing: ssh-keygen -t ed25519 -f <key> -C pixner -N ''  (never overwrites; key material never logged)",
     ],
     "vm-bootstrap": [
         "adb forward --remove tcp:8022; adb forward tcp:8022 tcp:8022",
@@ -1812,7 +1827,7 @@ DRY_PLAN = {
         "scp scripts/vm-diagnose-docker.sh scripts/vm-install-docker.sh droid@127.0.0.1:~/",
         "ssh: nohup bash ~/vm-diagnose-docker.sh (done-marker poll; tail must contain DOCKER_KERNEL_OK, else stop)",
         "ssh: nohup bash ~/vm-install-docker.sh (done-marker poll)",
-        "ssh: docker run --rm hello-world | head -2  (skipped when PIXEL_VPS_OFFLINE)",
+        "ssh: docker run --rm hello-world | head -2  (skipped when PIXNER_OFFLINE)",
     ],
     "charge-limit": [
         "guest: GUEST_ID=<guest_id> bash scripts/set-charge-limit.sh  (user 0 + guest, fixed key order)",
@@ -1832,7 +1847,7 @@ def dry_run_setup(args):
     if profile == "guest" and override:
         target = str(override)
     lines = [
-        "[dry-run] pixel-vps setup --profile %s" % profile,
+        "[dry-run] pixner setup --profile %s" % profile,
         "[dry-run] no adb/ssh commands are executed; no device state, state file or log file is written",
         "[dry-run] state file (not written): %s" % state_path(),
         "[dry-run] target user: %s   non_interactive=%s skip_ui=%s skip_docker=%s ui_timeout=%ss" % (
@@ -1888,7 +1903,7 @@ def cmd_verify(args):
             env["GUEST_ID"] = str(gid)
         elif args.profile == "owner":
             env.pop("GUEST_ID", None)
-        log("pixel-vps verify profile=%s log=%s" % (args.profile, log_path))
+        log("pixner verify profile=%s log=%s" % (args.profile, log_path))
         proc = run_cmd(["bash", str(SCRIPTS / "verify.sh")], timeout=420, env=env, cwd=str(REPO_ROOT))
         out = ((proc.stdout or "") + ("\n" + proc.stderr if proc.stderr else "")).rstrip()
         log("verify.sh output:\n" + out)
@@ -1931,7 +1946,7 @@ def cmd_doctor(args):
     def add(text=""):
         out_lines.append(text)
 
-    add("pixel-vps doctor — %s" % now_iso())
+    add("pixner doctor — %s" % now_iso())
     sp = state_path()
     if sp.exists():
         try:
@@ -2096,7 +2111,7 @@ def _deploy_locked(args):
             len(states), ",".join(states) or "none"))
     key = resolve_key_path()
     if not os.path.isfile(key):
-        raise PixelError("deploy preflight: ssh key %s not found — run setup first (python3 scripts/pixel-vps.py setup --profile guest)" % key)
+        raise PixelError("deploy preflight: ssh key %s not found — run setup first (python3 scripts/pixner.py setup --profile guest)" % key)
     if not adb.ensure_forward(SSH_PORT):
         raise PixelError("deploy preflight: adb forward tcp:%d failed (stale forward? adb forward --remove tcp:%d)" % (SSH_PORT, SSH_PORT))
     ok, detail = ssh_probe(key)
@@ -2165,7 +2180,7 @@ def _deploy_locked(args):
         mode = "compose"
         rollback = "ssh -p %d -i %s %s 'cd ~/apps/%s && docker compose down'" % (SSH_PORT, key, SSH_TARGET, name)
     else:
-        image = "pixel-vps/%s" % name
+        image = "pixner/%s" % name
         script = (
             'set -e\ncd "$HOME/apps/%s"\n'
             "docker build -t %s .\n"
@@ -2260,7 +2275,7 @@ def _deploy_locked(args):
         print_manual(Ctx(args, state, "guest"), "deploy-port-control-%d" % port,
                      "port %d is serving inside the VM but not reachable from the host (Port control)" % port,
                      manual_port_steps,
-                     rerun="python3 scripts/pixel-vps.py deploy --dir %s --port %d  (or just curl http://127.0.0.1:%d/)" % (args.dir, port, port))
+                     rerun="python3 scripts/pixner.py deploy --dir %s --port %d  (or just curl http://127.0.0.1:%d/)" % (args.dir, port, port))
         return 2
     return 0
 
@@ -2269,7 +2284,7 @@ def cmd_deploy(args):
     with StateLock():
         log_path = state_dir() / "runs" / (stamp() + "-deploy.log")
         log.open(log_path)
-        log("pixel-vps deploy dir=%s port=%s log=%s" % (args.dir, args.port, log_path))
+        log("pixner deploy dir=%s port=%s log=%s" % (args.dir, args.port, log_path))
         try:
             return _deploy_locked(args)
         except PixelError as exc:
@@ -2290,9 +2305,9 @@ def cmd_deploy(args):
 # ---------------------------------------------------------------------------
 def build_parser():
     parser = argparse.ArgumentParser(
-        prog="pixel-vps.py",
+        prog="pixner.py",
         description="Resumable orchestrator for turning a Pixel Android Linux Terminal into a Docker server.",
-        epilog="Exit codes: 0 done, 2 manual action needed, 1 failure. Run from the repo root: python3 scripts/pixel-vps.py <cmd>.",
+        epilog="Exit codes: 0 done, 2 manual action needed, 1 failure. Run from the repo root: python3 scripts/pixner.py <cmd>.",
     )
     sub = parser.add_subparsers(dest="cmd", required=True)
 
@@ -2337,10 +2352,10 @@ def main(argv=None):
     try:
         return int(args.func(args) or 0)
     except PixelError as exc:
-        print("pixel-vps: %s" % exc, file=sys.stderr)
+        print("pixner: %s" % exc, file=sys.stderr)
         return 1
     except KeyboardInterrupt:
-        print("pixel-vps: interrupted", file=sys.stderr)
+        print("pixner: interrupted", file=sys.stderr)
         return 130
 
 

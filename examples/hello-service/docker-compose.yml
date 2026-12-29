@@ -1,7 +1,7 @@
 services:
   hello:
     image: nginx:alpine
-    container_name: pixel-hello
+    container_name: pixner-hello
     restart: unless-stopped
     ports:
       - "8023:80"

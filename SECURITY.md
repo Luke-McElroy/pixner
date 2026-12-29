@@ -1,6 +1,6 @@
 # Security notes
 
-`pixel-vps` turns a phone into a small private server. That changes what is at
+`pixner` turns a phone into a small private server. That changes what is at
 stake on the device and what must never end up in this repo. Read this before
 committing anything, and again before exposing the VM to any network.
 
@@ -22,12 +22,12 @@ The scripts and docs use placeholders: `<guest_id>`, `<serial>`,
 ### Local state and CI
 
 - **State lives outside the repo.** The orchestrator keeps its state at
-  `~/.local/state/pixel-vps/` (`state.json`, logs, doctor bundles,
-  `ui-failures/` dumps; override with `PIXEL_VPS_STATE_DIR`). It records phase
+  `~/.local/state/pixner/` (`state.json`, logs, doctor bundles,
+  `ui-failures/` dumps; override with `PIXNER_STATE_DIR`). It records phase
   status, ids and paths only — no keys, tokens or serials. `.gitignore` also
   ignores `.local-state/`, `state.json`, `runs/`, `doctor-*.txt` and
   `ui-failures/` defensively in case a copy lands in the working tree.
-- **Doctor bundles are redacted.** `pixel-vps.py doctor` prints and writes a
+- **Doctor bundles are redacted.** `pixner.py doctor` prints and writes a
   health snapshot with serials omitted (`adb` output is reduced to counts and
   states; forward lists drop the serial column), private keys never printed
   and public keys never logged whole. Still read a bundle before sharing it.
@@ -43,7 +43,7 @@ The scripts and docs use placeholders: `<guest_id>`, `<serial>`,
 Treat it as compromised and rotate immediately:
 
 1. Generate a new key pair on the host
-   (`ssh-keygen -t ed25519 -f ~/.ssh/id_ed25519_pixel -C "pixel-vps"`).
+   (`ssh-keygen -t ed25519 -f ~/.ssh/id_ed25519_pixel -C "pixner"`).
 2. Replace the contents of `~/.ssh/authorized_keys` inside the VM with the new
    public key (`chmod 600`, owned by `droid`, ~100 bytes).
 3. Remove the old public key from any other `authorized_keys` it was installed

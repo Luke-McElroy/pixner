@@ -19,7 +19,7 @@ ssh -p 8022 -i ~/.ssh/id_ed25519_pixel droid@127.0.0.1 'docker ps; curl -s http:
 Or let the orchestrator do the same deploy in one step (from the repo root):
 
 ```sh
-python3 scripts/pixel-vps.py deploy --dir examples/hello-service --port 8023
+python3 scripts/pixner.py deploy --dir examples/hello-service --port 8023
 ```
 
 It syncs the folder to `~/apps/hello-service` over SSH, runs `docker compose up

@@ -1,4 +1,4 @@
-# pixel-vps runbook
+# pixner runbook
 
 The complete human procedure for turning a stock Pixel 6 (Android 15+) into a
 private Docker server, with the reasoning behind each step and the exact error
@@ -51,16 +51,16 @@ Key consequences of that picture:
 
 ## 1a. Automation layer — the orchestrator (fast path)
 
-`scripts/pixel-vps.py` runs Phases 0–8 as one resumable command. The manual
+`scripts/pixner.py` runs Phases 0–8 as one resumable command. The manual
 phases below remain the reference and the fallback; the orchestrator executes
 the same steps, it does not change them.
 
 ```bash
-python3 scripts/pixel-vps.py setup --profile guest      # recommended/default
-python3 scripts/pixel-vps.py verify                     # end-to-end check
-python3 scripts/pixel-vps.py doctor [--out FILE]        # redacted health bundle
-python3 scripts/pixel-vps.py status                     # last known phase state
-python3 scripts/pixel-vps.py deploy --dir <app> --port <vm_port> [--name N] [--container-port N]
+python3 scripts/pixner.py setup --profile guest      # recommended/default
+python3 scripts/pixner.py verify                     # end-to-end check
+python3 scripts/pixner.py doctor [--out FILE]        # redacted health bundle
+python3 scripts/pixner.py status                     # last known phase state
+python3 scripts/pixner.py deploy --dir <app> --port <vm_port> [--name N] [--container-port N]
 ```
 
 `setup` phases, in order:
@@ -71,7 +71,7 @@ terminal-settings → ssh-key → vm-bootstrap → docker → charge-limit → v
 ```
 
 - **State and resume.** State is written atomically to
-  `~/.local/state/pixel-vps/state.json` (`PIXEL_VPS_STATE_DIR` overrides the
+  `~/.local/state/pixner/state.json` (`PIXNER_STATE_DIR` overrides the
   directory). It holds phase status, ids and paths — never serials, private
   keys or tokens. A rerun resumes: each phase has a read-only postcondition
   check and is skipped only if that postcondition still verifies, so
@@ -378,7 +378,7 @@ On the host:
 
 ```bash
 KEY="${HOME}/.ssh/id_ed25519_pixel"
-[[ -f "$KEY" ]] || ssh-keygen -t ed25519 -f "$KEY" -C "pixel-vps" -N ""
+[[ -f "$KEY" ]] || ssh-keygen -t ed25519 -f "$KEY" -C "pixner" -N ""
 PUBKEY="$(cat "$KEY.pub")"
 printf '%s\n' "$PUBKEY" | wc -c      # remember this number (~100 bytes)
 ```
@@ -395,7 +395,7 @@ chmod 600 ~/.ssh/authorized_keys && wc -c ~/.ssh/authorized_keys
 ```
 
 `<PUBKEY>` is the literal public key string from `$KEY.pub`
-(`ssh-ed25519 AAAA... pixel-vps`). Type it **without quotes**: `send-line.py`
+(`ssh-ed25519 AAAA... pixner`). Type it **without quotes**: `send-line.py`
 rejects single quotes, and spaces are fine because `echo` joins its
 space-separated arguments with a single space, which reproduces the key line
 exactly. If the screenshot after the `echo` shows a mangled line, clear it
@@ -787,7 +787,7 @@ the VM may still be booting after a Terminal relaunch.
 
 Environment overrides: `SSH_KEY` (default `~/.ssh/id_ed25519_pixel`),
 `SSH_PORT` (default `8022`), `GUEST_ID` (default: auto-detect),
-`PIXEL_VPS_OFFLINE=1` (skip the `hello-world` network pull: run the already
+`PIXNER_OFFLINE=1` (skip the `hello-world` network pull: run the already
 present local image if there is one, otherwise report the step as skipped —
 never failed for lack of network). It exits non-zero on any FAIL and prints a
 final `verify: ALL CHECKS PASSED` or `verify: NOT ALL CHECKS PASSED`.
@@ -832,14 +832,14 @@ calibration-charge caveat above is unchanged.
 
 | Script | Runs on | Purpose |
 |---|---|---|
-| `scripts/pixel-vps.py` | host | resumable orchestrator: `setup` (Phases 0–8), `verify`, `doctor [--out]`, `deploy --dir --port [--name] [--container-port]`, `status`; state in `~/.local/state/pixel-vps/state.json`; exit 0/1/2 |
+| `scripts/pixner.py` | host | resumable orchestrator: `setup` (Phases 0–8), `verify`, `doctor [--out]`, `deploy --dir --port [--name] [--container-port]`, `status`; state in `~/.local/state/pixner/state.json`; exit 0/1/2 |
 | `scripts/ui-tap.py` | host | uiautomator XML dump / find / tap by text, content-desc or resource-id; ambiguous match = failure; saves failure dumps under `<state dir>/ui-failures/` |
 | `scripts/find-adb.sh` | host | print adb path (`$ADB` → `PATH` → SDK → Downloads); exit 1 with install hint if missing |
 | `scripts/host-check.sh` | host | read-only preflight (6 checks): adb, single authorized device, `pm list users`, Terminal package present, current user `0` (FAIL for setup if not owner), `dumpsys battery`; PASS/FAIL summary; never prints serials |
 | `scripts/setup-guest.sh` | host | create/reuse persistent Guest profile, enable Terminal for it, verify, print `GUEST_ID=<n>` last; refuses an ephemeral guest, stops on ambiguous/multiple guests, failed `pm enable` is fatal |
 | `scripts/send-line.py` | host | type one command line into Terminal via `adb shell input`; keyboard-state fail-closed; `--focus` taps a screen-size-scaled point only when the keyboard is down; `--stdin` supported |
 | `scripts/set-charge-limit.sh` | host | native 80% limit on user 0 **and** the Guest profile (or one explicit `--user`), per-user key order enforced, read-back + battery print |
-| `scripts/verify.sh` | host | end-to-end verification: adds Terminal version, key-only `sshd -T` assertions, VM RAM ≥ 3000 MB, SSH retries, `PIXEL_VPS_OFFLINE=1`; PASS/FAIL summary; non-zero exit on failure; serials redacted |
+| `scripts/verify.sh` | host | end-to-end verification: adds Terminal version, key-only `sshd -T` assertions, VM RAM ≥ 3000 MB, SSH retries, `PIXNER_OFFLINE=1`; PASS/FAIL summary; non-zero exit on failure; serials redacted |
 | `scripts/vm-bootstrap.sh` | VM (droid) | apt tmux + openssh-server, optional pubkey file, Port 8022 drop-in, key-only hardening + `sshd -T` assertions, append-dedupe `authorized_keys`, restart ssh (fatal on failure, no direct-sshd fallback), `ss -tln` |
 | `scripts/vm-diagnose-docker.sh` | VM (droid/sudo) | kernel config + unshare + veth + cgroup probes → `DOCKER_KERNEL_OK` / `DOCKER_KERNEL_MISSING` |
 | `scripts/vm-install-docker.sh` | VM (droid) | enforces the `DOCKER_KERNEL_OK` gate, iptables-legacy, Docker apt repo, Docker CE, docker group, enable service, versions, smoke test |

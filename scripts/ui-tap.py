@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""ui-tap.py — uiautomator dump / find / tap helper for pixel-vps.
+"""ui-tap.py — uiautomator dump / find / tap helper for pixner.
 
 WHY: the Terminal app has no adb-callable API for its settings (Memory size,
 Keep awake, Port control) or for first-run consent dialogs. uiautomator gives
@@ -26,7 +26,9 @@ Exit codes:
                  3 = tap happened but --expect-text was never satisfied.
 
 Failure dumps (dump/pull failure or a failed --expect-text assertion) are
-saved under ${PIXEL_VPS_STATE_DIR:-~/.local/state/pixel-vps}/ui-failures/.
+saved under ${PIXNER_STATE_DIR:-~/.local/state/pixner}/ui-failures/
+(PIXEL_VPS_STATE_DIR / the old ~/.local/state/pixel-vps dir are still used as
+fallbacks; see state_dir()).
 
 Privacy: the device serial is never printed. adb is resolved locally
 ($ADB, PATH, common install locations — same order as find-adb.sh) and every
@@ -108,8 +110,20 @@ def run_adb(adb, args, timeout=ADB_TIMEOUT):
 # state dir / failure dumps
 # --------------------------------------------------------------------------
 def state_dir():
-    base = os.environ.get("PIXEL_VPS_STATE_DIR") or "~/.local/state/pixel-vps"
-    return os.path.expanduser(base)
+    # PIXNER_STATE_DIR is primary; PIXEL_VPS_STATE_DIR is a backward-compatible
+    # alias. Mirrors scripts/pixner.py state_dir(), including the one-time
+    # fallback to the pre-rename ~/.local/state/pixel-vps dir when it holds
+    # state.json and the new dir does not.
+    base = os.environ.get("PIXNER_STATE_DIR") or os.environ.get("PIXEL_VPS_STATE_DIR")
+    if base:
+        return os.path.expanduser(base)
+    new_dir = os.path.expanduser("~/.local/state/pixner")
+    old_dir = os.path.expanduser("~/.local/state/pixel-vps")
+    if not os.path.exists(os.path.join(new_dir, "state.json")) and os.path.exists(
+        os.path.join(old_dir, "state.json")
+    ):
+        return old_dir
+    return new_dir
 
 
 def save_failure(content):

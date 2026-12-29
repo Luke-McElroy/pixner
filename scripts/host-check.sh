@@ -123,7 +123,7 @@ if printf '%s\n' "${pkg_list}" | grep -qx "package:${TERMINAL_PKG}"; then
   pass "Terminal package ${TERMINAL_PKG} is present on the device"
 else
   fail "Terminal package ${TERMINAL_PKG} is NOT present on this device — unsupported device/Android build: the Linux Terminal requires Android 15+ with the Linux development environment (enable it via Settings -> System -> Developer options -> Linux development environment, or update Android)."
-  info "without the built-in Terminal there is no Debian VM to host sshd/Docker; the rest of pixel-vps cannot proceed"
+  info "without the built-in Terminal there is no Debian VM to host sshd/Docker; the rest of pixner cannot proceed"
 fi
 
 # --- 5. current foreground user (owner-only setup preflight) --------------

@@ -1,4 +1,4 @@
-"""Device-free static checks for the pixel-vps repo.
+"""Device-free static checks for the pixner repo.
 
 Nothing here talks to a phone, adb or the network. Runs on a plain checkout:
 

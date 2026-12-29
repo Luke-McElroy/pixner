@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# verify.sh — end-to-end re-verification of the pixel-vps stack, run on the
+# verify.sh — end-to-end re-verification of the pixner stack, run on the
 # host while the phone is plugged in and the Guest profile's Terminal app is
 # open (VM running, Port control 8022 enabled).
 #
@@ -7,17 +7,21 @@
 #   * (re)creates the adb forward tcp:8022 -> tcp:8022
 #   * SSH may add 127.0.0.1 to ~/.ssh/known_hosts (StrictHostKeyChecking=accept-new)
 #   * `docker run --rm hello-world` pulls and removes a tiny container in the VM
-#     (skipped/substituted with a local image under PIXEL_VPS_OFFLINE=1)
+#     (skipped/substituted with a local image under PIXNER_OFFLINE=1;
+#      PIXEL_VPS_OFFLINE is accepted as a legacy alias)
 #
 # Device serials are never printed: only counts/states and redacted messages.
 #
 # Env overrides:
-#   SSH_KEY            private key for droid@127.0.0.1   (default: ~/.ssh/id_ed25519_pixel)
+#   SSH_KEY            private key for droid@127.0.0.1   (default: first of
+#                      ~/.ssh/id_ed25519_pixner, ~/.ssh/id_ed25519_pixel6,
+#                      ~/.ssh/id_ed25519_pixel, ~/.ssh/id_ed25519_pixner)
 #   SSH_PORT           host-side forwarded port          (default: 8022)
 #   GUEST_ID           guest user id if already known    (default: auto-detect)
 #                      — when set it is validated: must exist and be a GUEST-type user
-#   PIXEL_VPS_OFFLINE  1 = skip the hello-world network pull (uses the local
+#   PIXNER_OFFLINE     1 = skip the hello-world network pull (uses the local
 #                      image if present, otherwise prints a SKIP line)
+#                      (PIXEL_VPS_OFFLINE is accepted as a legacy alias)
 set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -26,9 +30,20 @@ source "${SCRIPT_DIR}/find-adb.sh"
 
 TERMINAL_PKG="com.android.virtualization.terminal"
 SSH_PORT="${SSH_PORT:-8022}"
-SSH_KEY="${SSH_KEY:-${HOME}/.ssh/id_ed25519_pixel}"
+if [[ -z "${SSH_KEY:-}" ]]; then
+  # Resolution order: ~/.ssh/id_ed25519_pixner > id_ed25519_pixel6 >
+  # id_ed25519_pixel > id_ed25519_pixner (default path; may not exist yet).
+  for candidate in id_ed25519_pixner id_ed25519_pixel6 id_ed25519_pixel; do
+    if [[ -f "${HOME}/.ssh/${candidate}" ]]; then
+      SSH_KEY="${HOME}/.ssh/${candidate}"
+      break
+    fi
+  done
+  SSH_KEY="${SSH_KEY:-${HOME}/.ssh/id_ed25519_pixner}"
+fi
 GUEST_ID="${GUEST_ID:-}"
-PIXEL_VPS_OFFLINE="${PIXEL_VPS_OFFLINE:-0}"
+# PIXNER_OFFLINE is primary; PIXEL_VPS_OFFLINE is a legacy alias.
+PIXNER_OFFLINE="${PIXNER_OFFLINE:-${PIXEL_VPS_OFFLINE:-0}}"
 SSH_READY_BUDGET_SECONDS=60
 
 PASS=0
@@ -324,9 +339,9 @@ else
   else
     info "ssh reachable after ${ssh_attempts} attempt(s) / $((SECONDS - ssh_start))s"
 
-    if [[ "${PIXEL_VPS_OFFLINE}" == "1" ]]; then
+    if [[ "${PIXNER_OFFLINE}" == "1" ]]; then
       # Offline: never pull. Use an already-present hello-world image, or skip.
-      remote_cmd='id; tmux -V; docker --version; if docker image inspect hello-world >/dev/null 2>&1; then docker run --rm --pull=never hello-world | head -2; else echo PIXEL_VPS_HELLO_SKIPPED; fi'
+      remote_cmd='id; tmux -V; docker --version; if docker image inspect hello-world >/dev/null 2>&1; then docker run --rm --pull=never hello-world | head -2; else echo PIXNER_HELLO_SKIPPED; fi'
     else
       remote_cmd='id; tmux -V; docker --version; docker run --rm hello-world | head -2'
     fi
@@ -342,13 +357,13 @@ else
       expect_match "droid uid 1000" "${ssh_out}" 'uid=1000\(droid\)'
       expect_match "tmux installed" "${ssh_out}" 'tmux [0-9]'
       expect_match "docker CLI present" "${ssh_out}" 'Docker version [0-9]'
-      if [[ "${PIXEL_VPS_OFFLINE}" == "1" ]]; then
+      if [[ "${PIXNER_OFFLINE}" == "1" ]]; then
         if printf '%s\n' "${ssh_out}" | grep -q 'Hello from Docker'; then
-          pass "hello-world ran from the already-present local image (PIXEL_VPS_OFFLINE=1; no pull)"
-        elif printf '%s\n' "${ssh_out}" | grep -q 'PIXEL_VPS_HELLO_SKIPPED'; then
-          skip "hello-world skipped: PIXEL_VPS_OFFLINE=1 and no local hello-world image is present (no network pull attempted)"
+          pass "hello-world ran from the already-present local image (PIXNER_OFFLINE=1; no pull)"
+        elif printf '%s\n' "${ssh_out}" | grep -q 'PIXNER_HELLO_SKIPPED'; then
+          skip "hello-world skipped: PIXNER_OFFLINE=1 and no local hello-world image is present (no network pull attempted)"
         else
-          fail "hello-world did not run under PIXEL_VPS_OFFLINE=1 and the local image was reported present (see ssh output above)"
+          fail "hello-world did not run under PIXNER_OFFLINE=1 and the local image was reported present (see ssh output above)"
         fi
       else
         expect_match "hello-world ran" "${ssh_out}" 'Hello from Docker'

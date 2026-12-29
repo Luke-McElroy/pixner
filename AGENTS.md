@@ -1,6 +1,6 @@
 # AGENTS.md — operating instructions for an AI agent
 
-You are bringing up **pixel-vps**: turning a stock Pixel 6-class Android phone
+You are bringing up **pixner**: turning a stock Pixel 6-class Android phone
 (with the built-in Linux Terminal) into a private Docker server. You run on the
 host (macOS or Linux) and drive the phone through `adb`. Follow the phases in
 order, satisfy each phase's exit criteria before moving on, and pause whenever
@@ -28,7 +28,7 @@ in [`docs/runbook.md`](docs/runbook.md). This file is the end-to-end checklist.
    not. If verification fails, use the failure-handling table — do not retry
    blindly.
 5. **Screenshots are verification, not artifacts.** Save them outside the repo
-   (e.g. `${TMPDIR:-/tmp}/pixel-vps/`) and look at them after every UI action.
+   (e.g. `${TMPDIR:-/tmp}/pixner/`) and look at them after every UI action.
 6. **Never type into the Terminal app unless the keyboard is up and Terminal
    has focus.** Use `scripts/send-line.py` and respect the tap/paste trap below.
 7. **No root, no bootloader unlock, no `adb root`, no custom ROMs.** Everything
@@ -52,16 +52,16 @@ in [`docs/runbook.md`](docs/runbook.md). This file is the end-to-end checklist.
 
 ## Fast path (orchestrator)
 
-`scripts/pixel-vps.py` automates Phases 0–8 below as a resumable run. The
+`scripts/pixner.py` automates Phases 0–8 below as a resumable run. The
 manual phases remain the proven fallback and the reference for what each step
 does; use them when the orchestrator stops or when you want to drive by hand.
 
 ```bash
-python3 scripts/pixel-vps.py setup --profile guest     # recommended/default (proven)
-python3 scripts/pixel-vps.py verify                    # end-to-end check
-python3 scripts/pixel-vps.py doctor                    # redacted health snapshot
-python3 scripts/pixel-vps.py status                    # where the last run stopped
-python3 scripts/pixel-vps.py setup --dry-run           # plan only, no device calls
+python3 scripts/pixner.py setup --profile guest     # recommended/default (proven)
+python3 scripts/pixner.py verify                    # end-to-end check
+python3 scripts/pixner.py doctor                    # redacted health snapshot
+python3 scripts/pixner.py status                    # where the last run stopped
+python3 scripts/pixner.py setup --dry-run           # plan only, no device calls
 ```
 
 Setup options: `--profile guest|owner`, `--guest-id N`, `--skip-ui`,
@@ -73,8 +73,8 @@ block; do those steps on the phone, then **rerun the same command to resume**.
 Resume is postcondition-checked: a phase is skipped only if its read-only
 postcondition still verifies, so rerunning is always safe.
 
-**State** lives at `~/.local/state/pixel-vps/state.json` (override with
-`PIXEL_VPS_STATE_DIR`), outside the repo; it records phase status and ids only
+**State** lives at `~/.local/state/pixner/state.json` (override with
+`PIXNER_STATE_DIR`), outside the repo; it records phase status and ids only
 — never serials, private keys or tokens. `doctor` writes a redacted bundle
 (default filename `doctor-<timestamp>.txt` in that same directory, or
 `--out FILE`).
@@ -162,7 +162,7 @@ Rules, and the reasons behind them:
 - **Screenshot after every send** (and after every UI action):
 
   ```bash
-  SHOT_DIR="${TMPDIR:-/tmp}/pixel-vps"; mkdir -p "$SHOT_DIR"
+  SHOT_DIR="${TMPDIR:-/tmp}/pixner"; mkdir -p "$SHOT_DIR"
   "$ADB_BIN" exec-out screencap -p > "$SHOT_DIR/step.png"
   ```
 
@@ -320,7 +320,7 @@ On the host:
 ```bash
 KEY="${HOME}/.ssh/id_ed25519_pixel"
 if [[ ! -f "${KEY}" ]]; then
-  ssh-keygen -t ed25519 -f "${KEY}" -C "pixel-vps" -N ""
+  ssh-keygen -t ed25519 -f "${KEY}" -C "pixner" -N ""
 fi
 PUBKEY="$(cat "${KEY}.pub")"
 printf '%s\n' "${PUBKEY}" | wc -c        # ~100 bytes; remember this length
@@ -332,7 +332,7 @@ Terminal, **one line at a time**, screenshotting after each:
 
 1. `mkdir -p ~/.ssh && chmod 700 ~/.ssh`
 2. `echo <PUBKEY> > ~/.ssh/authorized_keys` — substitute the literal public
-   key string (`ssh-ed25519 AAAA... pixel-vps`). **No quotes around it:**
+   key string (`ssh-ed25519 AAAA... pixner`). **No quotes around it:**
    `send-line.py` rejects single quotes, and none are needed — spaces are
    fine because `echo` joins its arguments with a single space, which
    reproduces the key line exactly. This is long; screenshot right after to
@@ -587,7 +587,7 @@ copy.
    `publickey`) and VM RAM (≥ 3000 MB, reports the actual total). The SSH
    probe retries while the VM is still coming up.
    Overrides: `SSH_KEY=...`, `SSH_PORT=...`, `GUEST_ID=...`,
-   `PIXEL_VPS_OFFLINE=1` (skip the hello-world network pull: use a local
+   `PIXNER_OFFLINE=1` (skip the hello-world network pull: use a local
    image if present, otherwise the check is skipped, never failed for lack of
    network).
 3. **Optional full power-cycle test** (owner): power the phone off, plug it in
@@ -663,7 +663,7 @@ the device serial or any key material.
 | Guest disappears / `<guest_id>` changes between runs | Guest was created through the phone UI (ephemeral; observed auto-removed after switching away) | re-run `scripts/setup-guest.sh` from the owner profile (`pm create-user --guest`) and parse the new `GUEST_ID=<n>`; **never remove users** |
 | `setup-guest.sh` refuses: the guest is ephemeral (or its ephemeral flags cannot be determined) | a UI-created/ephemeral guest is unsafe — Android auto-removes it and destroys the VM disk | **stop and escalate to the owner; never remove the user.** Explain the risk, record `pm list users` / `dumpsys user`, and let the owner decide; do not retry across it |
 | `setup-guest.sh` stops: multiple GUEST-type users (ambiguous) | more than one guest profile exists (it lists ids only) | **stop; never remove any user.** Ask the owner which one is the server; do not guess an id |
-| `python3 scripts/pixel-vps.py setup` exits `2` with `OWNER ACTION REQUIRED — phase <name>` | the run needs a person on the phone (consent, settings, profile switch) | do the numbered steps on the phone, then **rerun the same command to resume**; phases with a verified postcondition are skipped |
+| `python3 scripts/pixner.py setup` exits `2` with `OWNER ACTION REQUIRED — phase <name>` | the run needs a person on the phone (consent, settings, profile switch) | do the numbered steps on the phone, then **rerun the same command to resume**; phases with a verified postcondition are skipped |
 | `host-check`/setup: Linux Terminal package is NOT present on the device | unsupported device or Android build | unsupported: needs a Pixel with the Linux Terminal feature — update Android / enable the Linux development environment in Developer Options, or use another phone; stop |
 | Terminal icon missing / not pinned / disabled in Guest | Guest not running yet, or package not enabled for that user | run `scripts/setup-guest.sh`; owner switches to Guest; if the icon is missing or not pinned, launch with `am start --user <guest_id> -n com.android.virtualization.terminal/.new2.ui.MainActivity` (owner still taps the first-run prompts) |
 | Terminal stuck on first-run / image download | VM image still downloading | wait, keep the phone on Wi-Fi, do not force-stop mid-download |
@@ -690,7 +690,7 @@ the device serial or any key material.
 | charge limit did not stick (e.g. battery charging past 80–90% while the Guest is foreground) | keys written in reverse order, or only one user's copy set — user 0 set but the Guest's own copy missing | re-run `scripts/set-charge-limit.sh` (writes user 0 **and** the Guest, in order); check BOTH users: `settings get --user 0 secure charge_optimization_mode` and `settings get --user <guest_id> secure charge_optimization_mode` = 1, with `adaptive_charging_enabled` = 0 for each |
 | battery charged to 100% despite the limit | calibration charge (~every 10th cycle / ~1–2 weeks, even with the limit on), it was below 80 and charging up, the Guest copy of the keys was missing, or it charged while the phone was powered off (the limit applies with the OS booted) | if it crossed 80 with the Guest foreground, re-run `set-charge-limit.sh` and check both users' keys; otherwise leave the keys as-is; it will not self-discharge to 80% on AC — re-check once below 80 / OS booted, and confirm both users' keys with `set-charge-limit.sh` |
 | after phone reboot, SSH fails | VM not started yet | unlock owner first (FBE), switch to Guest, open Terminal, rerun `verify.sh` |
-| owner mode (`--profile owner`): VM disk/containers gone after clearing Terminal app data, uninstalling Terminal, or a factory reset | in owner mode the VM disk lives in the owner's Terminal app data | expected loss; recreate with `python3 scripts/pixel-vps.py setup --profile owner` and redeploy. Guest mode keeps the VM disk separate from the owner profile (lost only if the Guest is removed/recreated). Owner mode is built but not yet hardware-validated |
+| owner mode (`--profile owner`): VM disk/containers gone after clearing Terminal app data, uninstalling Terminal, or a factory reset | in owner mode the VM disk lives in the owner's Terminal app data | expected loss; recreate with `python3 scripts/pixner.py setup --profile owner` and redeploy. Guest mode keeps the VM disk separate from the owner profile (lost only if the Guest is removed/recreated). Owner mode is built but not yet hardware-validated |
 | `pkill -f` killed your own session/script | pattern matched the caller | kill by pid only (`ss -ltnp` / `pgrep -x sshd` then `kill <pid>`) |
 | tmux sessions gone after VM restart | expected: tmux dies with the VM | `tmux new -As dev`; use `tmux ls` to list |
 | containers not running after VM restart | started without a restart policy | recreate with `--restart unless-stopped` |

@@ -9,6 +9,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- Terminal UI `scripts/pixner-tui.py`: a curses dashboard/menu (Setup, Verify,
+  Doctor, Deploy an app, Status, Charge limit (80%), Host check, Quit) that
+  shells out to `scripts/pixner.py` with `--profile guest|owner`, refreshes
+  its status block from a bounded `doctor` call, and falls back to a plain
+  numbered text menu without a TTY or with `--text`. Device-free tests live in
+  `tests/test_tui.py`.
 - Resumable orchestrator CLI `scripts/pixel-vps.py`:
   `setup [--profile guest|owner] [--guest-id N] [--skip-ui] [--skip-docker]
   [--dry-run] [--non-interactive]`, `verify`, `doctor [--out]`,
@@ -39,6 +45,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- Renamed pixel-vps -> pixner: the orchestrator is now `scripts/pixner.py`,
+  state defaults to `~/.local/state/pixner`, and the CLI/brand strings say
+  `pixner`. Backward compatibility is kept: `PIXEL_VPS_STATE_DIR`,
+  `PIXEL_VPS_OFFLINE` and `PIXEL_VPS_SKIP_DIAGNOSE` still work as fallback
+  aliases for `PIXNER_STATE_DIR`, `PIXNER_OFFLINE` and
+  `PIXNER_SKIP_DIAGNOSE`; an existing `~/.local/state/pixel-vps/state.json`
+  is reused when the new state dir has none; host SSH key resolution is
+  `SSH_KEY` env > `~/.ssh/id_ed25519_pixner` > `~/.ssh/id_ed25519_pixel6` >
+  `~/.ssh/id_ed25519_pixel`, generating `id_ed25519_pixner` only when none
+  exists (existing keys are never overwritten).
 - Hardened host-side scripts: `host-check.sh` now runs 6 checks (including
   Linux Terminal package presence), treats a current user other than the owner
   as a FAIL for setup, and never prints serials; `setup-guest.sh` refuses an

@@ -5,7 +5,8 @@
 # RUN INSIDE THE VM as droid (passwordless sudo). The kernel diagnostics in
 # vm-diagnose-docker.sh (expected beside this script) MUST pass first: this
 # script runs it and aborts unless it exits 0 and prints DOCKER_KERNEL_OK.
-# PIXEL_VPS_SKIP_DIAGNOSE=1 explicitly bypasses that gate (at your own risk).
+# PIXNER_SKIP_DIAGNOSE=1 explicitly bypasses that gate (at your own risk).
+# (PIXEL_VPS_SKIP_DIAGNOSE is accepted as a legacy alias.)
 #
 # Idempotent: safe to re-run.
 set -euo pipefail
@@ -20,12 +21,14 @@ fi
 
 # --- 0. kernel diagnostics gate ------------------------------------------
 diag_script="${SCRIPT_DIR}/vm-diagnose-docker.sh"
-if [[ "${PIXEL_VPS_SKIP_DIAGNOSE:-}" == "1" ]]; then
-  printf 'vm-install-docker: WARNING: PIXEL_VPS_SKIP_DIAGNOSE=1 — skipping vm-diagnose-docker.sh gate at your own risk\n' >&2
+# PIXNER_SKIP_DIAGNOSE is primary; PIXEL_VPS_SKIP_DIAGNOSE is a legacy alias.
+skip_diagnose="${PIXNER_SKIP_DIAGNOSE:-${PIXEL_VPS_SKIP_DIAGNOSE:-}}"
+if [[ "${skip_diagnose}" == "1" ]]; then
+  printf 'vm-install-docker: WARNING: PIXNER_SKIP_DIAGNOSE=1 — skipping vm-diagnose-docker.sh gate at your own risk\n' >&2
 else
   if [[ ! -r "${diag_script}" ]]; then
     printf 'vm-install-docker: refusing to install: diagnostics script not found/readable beside this script: %s\n' "${diag_script}" >&2
-    printf '  copy vm-diagnose-docker.sh next to vm-install-docker.sh (or set PIXEL_VPS_SKIP_DIAGNOSE=1 to bypass).\n' >&2
+    printf '  copy vm-diagnose-docker.sh next to vm-install-docker.sh (or set PIXNER_SKIP_DIAGNOSE=1 to bypass).\n' >&2
     exit 1
   fi
   printf 'vm-install-docker: running kernel diagnostics first: %s\n' "${diag_script}"

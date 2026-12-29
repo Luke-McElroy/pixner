@@ -55,8 +55,8 @@ __pycache__/
 venv/
 
 # ---------------------------------------------------------------------------
-# pixel-vps local state (defensive: the real state lives outside the repo in
-# ~/.local/state/pixel-vps/ via PIXEL_VPS_STATE_DIR, and holds no secrets)
+# pixner local state (defensive: the real state lives outside the repo in
+# ~/.local/state/pixner/ via PIXNER_STATE_DIR, and holds no secrets)
 # ---------------------------------------------------------------------------
 .local-state/
 state.json

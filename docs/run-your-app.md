@@ -1,4 +1,4 @@
-# run-your-app — agent handoff: deploy your own app on pixel-vps
+# run-your-app — agent handoff: deploy your own app on pixner
 
 You are an AI agent on the host (macOS or Linux). The phone is **already set
 up** as a private Docker server. Your job: build **your own app / Dockerfile**
@@ -28,7 +28,7 @@ Deploy <app> onto my pixel-vps phone (it is already set up; do not redo setup).
 - Env/secrets: <path to .env on host, or "none"> (never paste secret values)
 - Data to persist: <container paths / volume names, or "none">
 
-Follow pixel-vps/docs/run-your-app.md. Do not commit or push anything, and do
+Follow pixner/docs/run-your-app.md. Do not commit or push anything, and do
 not touch scripts, AGENTS.md, the runbook, pixel-hello, or the Guest profile.
 Verify each stage with the commands in the doc and report the pasted evidence:
 preflight output, image build + size, docker inspect status/restart policy,
@@ -61,7 +61,7 @@ Do not trust the list — check it live. Run this once per shell; `KEY`, `vm`
 and `ADB_BIN` stay defined for the rest of the doc.
 
 ```bash
-cd /path/to/pixel-vps          # repo root on the host
+cd /path/to/pixner          # repo root on the host
 KEY="$HOME/.ssh/id_ed25519_pixel"
 [ -f "$KEY" ] || KEY="$HOME/.ssh/id_ed25519_pixel6"   # this Mac actually uses the _pixel6 key
 [ -f "$KEY" ] || echo "ERROR: no key at $KEY - set KEY to the host private key paired with the VM"
@@ -82,10 +82,10 @@ Do not record the device serial from `adb devices` anywhere. If the preflight
 fails, stop here and fix the link via [`../AGENTS.md`](../AGENTS.md) Phase 5 /
 `scripts/verify.sh` — nothing below will work without it.
 
-### Fast path — `pixel-vps.py deploy`
+### Fast path — `pixner.py deploy`
 
 ```bash
-python3 scripts/pixel-vps.py deploy --dir <app-path-on-host> --port <vm_port> \
+python3 scripts/pixner.py deploy --dir <app-path-on-host> --port <vm_port> \
   [--name <app>] [--container-port <container_port>]
 ```
 
