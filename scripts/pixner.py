@@ -4,7 +4,7 @@ Terminal) into a private Docker server over adb + SSH.
 
 Subcommands
   setup   [--profile guest|owner] [--guest-id N] [--skip-ui] [--skip-docker]
-          [--dry-run] [--non-interactive] [--ui-timeout SEC]
+          [--dry-run] [--non-interactive] [--ui-timeout SEC] [--download-wait SEC]
   verify  [--profile guest|owner] [--guest-id N]
   doctor  [--out [FILE]]
   deploy  --dir DIR --port N [--name NAME] [--container-port N]
@@ -36,6 +36,7 @@ import argparse
 import base64
 import fcntl
 import hashlib
+import itertools
 import json
 import os
 import re
@@ -69,6 +70,7 @@ PHASES = [
     "vm-bootstrap",
     "docker",
     "charge-limit",
+    "persistence",
     "verify",
 ]
 MUTATION_PHASES = (
@@ -99,6 +101,28 @@ SSHD_EXPECTED = (
 
 VM_RAM_MIN_MB = 3000
 PROFILES = ("guest", "owner")
+
+# Remote long-running jobs: budgets (seconds) and heartbeat labels.
+BOOTSTRAP_TIMEOUT = 600
+DIAGNOSE_TIMEOUT = 180
+INSTALL_TIMEOUT = 900
+DEPLOY_TIMEOUT = 900
+BOOTSTRAP_LABEL = "VM bootstrap (tmux + sshd)"
+DIAGNOSE_LABEL = "Docker kernel check"
+INSTALL_LABEL = "Docker install"
+DEFAULT_DOWNLOAD_WAIT = 600.0
+
+# Waiting framing (first-launch image download after the Install tap).
+DOWNLOAD_WAIT_STEPS = [
+    "Nothing to do right now — the ~607 MB Debian image is downloading on the phone.",
+    "Keep the phone on Wi-Fi, plugged in, and do NOT close or force-stop Terminal.",
+    "Press Enter once the Terminal shows a prompt like droid@...:~$.",
+    "Never tap 'Remove guest'.",
+]
+MANUAL_TITLE = "OWNER ACTION REQUIRED — phase %s"
+MANUAL_PROMPT = "Press Enter when the owner has finished the steps above (Ctrl-C to stop)... "
+WAITING_TITLE = "WAITING — phase %s (nothing for you to do yet)"
+WAITING_PROMPT = "Press Enter once the Terminal shows the droid@...:~$ prompt (Ctrl-C to stop)... "
 
 
 def profile_label(profile):
@@ -637,10 +661,19 @@ def offline_mode():
 # ---------------------------------------------------------------------------
 # SSH helpers (port 8022 through adb forward)
 # ---------------------------------------------------------------------------
-def resolve_key_path():
+def resolve_key_path(state=None):
+    """Resolve the SSH private key: env SSH_KEY > state["key_path"] > defaults.
+
+    Default chain: id_ed25519_pixner (preferred/generated) > id_ed25519_pixel6
+    > id_ed25519_pixel (pre-rename keys still work).
+    """
     env = os.environ.get("SSH_KEY")
     if env:
         return os.path.expanduser(env)
+    if state:
+        stored = state.get("key_path")
+        if stored:
+            return os.path.expanduser(str(stored))
     primary = Path.home() / ".ssh" / "id_ed25519_pixner"
     if primary.exists():
         return str(primary)
@@ -664,16 +697,32 @@ def _host_key_mismatch(text):
     return "REMOTE HOST IDENTIFICATION HAS CHANGED" in text or "Host key verification failed" in text
 
 
-def ssh_exec(key_path, remote_cmd, timeout=20, input=None, allow_reset=True):
+HOST_KEY_RECOVERY_COMMAND = "ssh-keygen -R '[127.0.0.1]:%d'" % SSH_PORT
+
+
+def host_key_mismatch_message():
+    """Exact one-shot recovery instructions for a changed VM host key.
+
+    The VM host key legitimately changes after a fresh VM / VM disk loss, so we
+    never rewrite known_hosts automatically: the owner runs the one command.
+    """
+    return (
+        "SSH host key mismatch for [%s]:%d — the VM's host key changed, which is expected after a fresh VM "
+        "or VM disk loss. Nothing was changed automatically. Run this one-shot recovery command on the host, "
+        "then rerun: %s" % (SSH_HOST, SSH_PORT, HOST_KEY_RECOVERY_COMMAND)
+    )
+
+
+def ssh_exec(key_path, remote_cmd, timeout=20, input=None, allow_reset=None):
+    # allow_reset is kept only for signature compatibility; the old automatic
+    # `ssh-keygen -R` reset is gone (host-key mismatch now fails closed).
     proc = run_cmd(ssh_base(key_path) + [SSH_TARGET, remote_cmd], timeout=timeout, input=input)
-    if proc.returncode == 255 and _host_key_mismatch(proc.stderr or "") and allow_reset:
-        log("ssh: stale known_hosts entry for [127.0.0.1]:%d; removing it once (loopback only)" % SSH_PORT)
-        run_cmd(["ssh-keygen", "-R", "[127.0.0.1]:%d" % SSH_PORT], timeout=15)
-        proc = run_cmd(ssh_base(key_path) + [SSH_TARGET, remote_cmd], timeout=timeout, input=input)
+    if proc.returncode == 255 and _host_key_mismatch(proc.stderr or ""):
+        raise PixelError(host_key_mismatch_message())
     return proc
 
 
-def ssh_probe(key_path, timeout=12, allow_reset=True):
+def ssh_probe(key_path, timeout=12, allow_reset=None):
     if not key_path or not os.path.isfile(key_path):
         return False, "ssh key missing (%s)" % key_path
     proc = ssh_exec(key_path, "id -un", timeout=timeout, allow_reset=allow_reset)
@@ -723,37 +772,223 @@ def apply_keyonly(key_path):
     return ssh_exec(key_path, cmd, timeout=60)
 
 
-def remote_long_run(key_path, name, script, timeout=900, poll=4):
-    """Run a script in the VM detached (nohup) with a done-marker file.
+def format_elapsed(seconds):
+    """Elapsed duration for heartbeat lines: '45s' (<60s) else '3m 10s'."""
+    seconds = max(0, int(seconds))
+    if seconds < 60:
+        return "%ds" % seconds
+    return "%dm %ds" % (seconds // 60, seconds % 60)
 
-    Host-side timeouts therefore never kill VM work: if `timeout` elapses we
-    return timed_out=True and the remote process keeps going. Polling uses
-    short ssh calls. Returns {"rc": int|None, "log": str, "timed_out": bool}.
+
+def format_budget(seconds):
+    """Budget duration for heartbeat lines: '15m', '10m' (or '3m 10s' if odd)."""
+    seconds = max(0, int(seconds))
+    if seconds >= 60 and seconds % 60 == 0:
+        return "%dm" % (seconds // 60)
+    return format_elapsed(seconds)
+
+
+def heartbeat_started(label, timeout):
+    """t=0 line emitted after launch; the duration phrase scales with the budget."""
+    if timeout <= 180:
+        takes = "under a minute"
+    elif timeout <= 600:
+        takes = "1-3 minutes"
+    else:
+        takes = "3-10 minutes"
+    return ("%s: started in the VM — this normally takes %s. "
+            "Keep the phone plugged in and leave Terminal open." % (label, takes))
+
+
+def heartbeat_line(label, elapsed, timeout):
+    """Pure heartbeat text (no I/O, no clock) for one progress moment.
+
+    elapsed <= 0 is the t=0 "started" line; elapsed >= 0.8*timeout warns that
+    the job is close to the budget and that a timed-out job keeps running.
     """
-    safe = re.sub(r"[^a-zA-Z0-9_.-]", "_", name)
-    rdir = "$HOME/.pixner"
-    up = ssh_exec(key_path, "mkdir -p %s && cat > %s/%s.sh" % (rdir, rdir, safe), timeout=30, input=script)
-    if up.returncode != 0:
-        return {"rc": -1, "log": (up.stderr or up.stdout or "").strip(), "timed_out": False}
-    launch = (
-        "rm -f {d}/{n}.exit; nohup bash -c 'bash {d}/{n}.sh; rc=$?; echo \"$rc\" > {d}/{n}.exit' "
-        "> {d}/{n}.log 2>&1 < /dev/null & echo launched"
-    ).format(d=rdir, n=safe)
-    started = ssh_exec(key_path, launch, timeout=25)
-    if started.returncode != 0 or "launched" not in (started.stdout or ""):
-        return {"rc": -1, "log": (started.stderr or started.stdout or "").strip(), "timed_out": False}
+    if elapsed <= 0:
+        return heartbeat_started(label, timeout)
+    if elapsed >= 0.8 * timeout:
+        return ("%s: still running in the VM — %s elapsed, close to the %s budget. "
+                "If it passes the budget I will leave it running and tell you how to check it."
+                % (label, format_elapsed(elapsed), format_budget(timeout)))
+    return ("%s: still running in the VM — %s elapsed (budget %s). "
+            "Keep the phone plugged in and leave Terminal open."
+            % (label, format_elapsed(elapsed), format_budget(timeout)))
+
+
+def heartbeat_progress(label):
+    """Host-side progress callback; invoked only from the local poll loop."""
+    def callback(elapsed, timeout):
+        log(heartbeat_line(label, elapsed, timeout))
+    return callback
+
+
+def deploy_label(name):
+    return "building and starting %s" % name
+
+
+def already_running_message(name):
+    return "remote job '%s' already running — wait, then rerun setup to verify" % name
+
+
+def timeout_check_hint(script, job, timeout, key):
+    """Augmented timeout text: job keeps running, exact tail command + rerun."""
+    return (
+        "%s is still running in the VM after %ds. Nothing was lost — it keeps going. "
+        "Check it with: ssh -p %d -i %s %s 'tail -n 40 ~/.pixner/%s.log', then rerun setup to verify."
+        % (script, int(timeout), SSH_PORT, key, SSH_TARGET, job)
+    )
+
+
+def remote_timeout_error(res, script, job, timeout, key):
+    hint = timeout_check_hint(script, job, timeout, key)
+    if res.get("already_running"):
+        return (res.get("message") or already_running_message(job)) + " " + hint
+    return hint
+
+
+REMOTE_LOCKED_MARK = "PIXNER_LOCKED"
+REMOTE_LAUNCHED_MARK = "PIXNER_LAUNCHED"
+_RUN_TOKEN_COUNTER = itertools.count(1)
+
+
+def _remote_run_token():
+    return "%d-%d-%s" % (os.getpid(), next(_RUN_TOKEN_COUNTER), os.urandom(3).hex())
+
+
+def _remote_runner_script():
+    return (
+        "#!/bin/bash\n"
+        "d=\"$1\"\n"
+        "bash \"$d/job.sh\"\n"
+        "rc=$?\n"
+        "echo \"$rc\" > \"$d/exit\"\n"
+    )
+
+
+def _remote_launch_command(safe, token):
+    """Remote shell snippet: write a unique run dir, take the fixed lock if
+    free, then detach the runner (which inherits the lock fd for its lifetime).
+
+    Never touches another run's markers: if the lock is held the new run dir is
+    removed and PIXNER_LOCKED + the live run dir path is printed.
+    """
+    runner = _remote_runner_script()
+    return (
+        "set -e\n"
+        "root=\"$HOME/.pixner\"\n"
+        "mkdir -p \"$root/runs\"\n"
+        "d=\"$root/runs/%s-%s\"\n"
+        "mkdir -p \"$d\"\n"
+        "cat > \"$d/job.sh\"\n"
+        "cat > \"$d/runner.sh\" <<'PIXNER_RUNNER_EOF'\n"
+        "%s"
+        "PIXNER_RUNNER_EOF\n"
+        "exec 9>\"$root/%s.lock\"\n"
+        "if ! flock -n 9; then\n"
+        "  rm -rf \"$d\"\n"
+        "  echo \"%s $(readlink \"$root/%s.current\" 2>/dev/null || true)\"\n"
+        "  exit 0\n"
+        "fi\n"
+        "ln -sfn \"$d\" \"$root/%s.current\"\n"
+        "ln -sfn \"$d/log\" \"$root/%s.log\"\n"
+        "setsid bash \"$d/runner.sh\" \"$d\" 9>&9 > \"$d/log\" 2>&1 < /dev/null &\n"
+        "echo \"%s\"\n"
+    ) % (safe, token, runner, safe, REMOTE_LOCKED_MARK, safe, safe, safe, REMOTE_LAUNCHED_MARK)
+
+
+def _poll_remote_job(key_path, run_dir, timeout, poll, progress, already_running, message):
     deadline = time.time() + timeout
+    started_at = time.time()
     rc = None
+    last_bucket = 0
+    if progress is not None:
+        # t=0 heartbeat is host-side only; the remote job is already detached.
+        progress(0.0, timeout)
     while time.time() < deadline:
         time.sleep(poll)
-        q = ssh_exec(key_path, "cat %s/%s.exit 2>/dev/null || true" % (rdir, safe), timeout=15)
+        elapsed = time.time() - started_at
+        bucket = int(elapsed) // 30
+        if progress is not None and bucket != last_bucket:
+            last_bucket = bucket
+            progress(elapsed, timeout)
+        q = ssh_exec(key_path, 'cat "%s/exit" 2>/dev/null || true' % run_dir, timeout=15)
         out = (q.stdout or "").strip()
         tail = out.splitlines()[-1].strip() if out else ""
         if re.fullmatch(r"-?\d+", tail):
             rc = int(tail)
             break
-    tail_proc = ssh_exec(key_path, "tail -n 80 %s/%s.log 2>/dev/null || true" % (rdir, safe), timeout=20)
-    return {"rc": rc, "log": tail_proc.stdout or "", "timed_out": rc is None}
+    tail_proc = ssh_exec(key_path, 'tail -n 80 "%s/log" 2>/dev/null || true' % run_dir, timeout=20)
+    return {
+        "rc": rc,
+        "log": tail_proc.stdout or "",
+        "timed_out": rc is None,
+        "already_running": already_running,
+        "run_dir": run_dir,
+        "message": message,
+    }
+
+
+def remote_long_run(key_path, name, script, timeout=900, poll=4, progress=None):
+    """Run a script in the VM detached (nohup-style) under a fixed remote lock.
+
+    * Every attempt writes into its own run dir (~/.pixner/runs/<name>-<token>)
+      holding {job.sh, runner.sh, log, exit}; a fixed ~/.pixner/<name>.lock is
+      held with `flock -n` for the whole job duration by the detached runner.
+    * If the lock is held, NOTHING is launched and the running job's markers
+      are never touched: we attach to the live run dir (readlink of
+      ~/.pixner/<name>.current) and poll its exit marker until timeout.
+    * Host-side timeouts never kill VM work: a timed out job keeps its lock and
+      markers, and a rerun attaches to it again.
+    * `progress(elapsed, timeout)` is called from the host poll loop only (t=0
+      plus when int(elapsed)//30 changes); no ssh call is added per tick.
+    Returns {"rc": int|None, "log": str, "timed_out": bool,
+             "already_running": bool, "run_dir": str|None, "message": str|None}.
+    """
+    safe = re.sub(r"[^a-zA-Z0-9_.-]", "_", name)
+    token = _remote_run_token()
+    launch = _remote_launch_command(safe, token)
+    started = ssh_exec(key_path, launch, timeout=40, input=script)
+    out = (started.stdout or "").strip()
+    if started.returncode != 0:
+        return {
+            "rc": -1,
+            "log": (started.stderr or started.stdout or "").strip(),
+            "timed_out": False,
+            "already_running": False,
+            "run_dir": None,
+            "message": None,
+        }
+    locked_dir = None
+    for line in out.splitlines():
+        line = line.strip()
+        if line.startswith(REMOTE_LOCKED_MARK):
+            locked_dir = line[len(REMOTE_LOCKED_MARK):].strip()
+            break
+    if locked_dir is not None:
+        message = already_running_message(name)
+        if not locked_dir:
+            return {
+                "rc": None,
+                "log": "",
+                "timed_out": True,
+                "already_running": True,
+                "run_dir": None,
+                "message": message,
+            }
+        return _poll_remote_job(key_path, locked_dir, timeout, poll, progress, True, message)
+    if REMOTE_LAUNCHED_MARK not in out:
+        return {
+            "rc": -1,
+            "log": out or (started.stderr or "").strip(),
+            "timed_out": False,
+            "already_running": False,
+            "run_dir": None,
+            "message": None,
+        }
+    run_dir = "$HOME/.pixner/runs/%s-%s" % (safe, token)
+    return _poll_remote_job(key_path, run_dir, timeout, poll, progress, False, None)
 
 
 # ---------------------------------------------------------------------------
@@ -1283,6 +1518,7 @@ class Ctx:
         self.skip_ui = bool(getattr(args, "skip_ui", False))
         self.skip_docker = bool(getattr(args, "skip_docker", False))
         self.ui_timeout = float(getattr(args, "ui_timeout", 120.0) or 120.0)
+        self.download_wait = float(getattr(args, "download_wait", DEFAULT_DOWNLOAD_WAIT) or 0.0)
 
     def target_user(self):
         if self.profile == "owner":
@@ -1333,12 +1569,17 @@ def mark(ctx, name, status, detail=""):
     save_state(ctx.state)
 
 
-def print_manual(ctx, name, detail, steps, rerun=None):
-    lines = ["", "=" * 72, "OWNER ACTION REQUIRED — phase %s" % name, "  %s" % detail, "=" * 72]
+def print_manual(ctx, name, detail, steps, rerun=None, title=None, prompt=None):
+    heading = title or MANUAL_TITLE
+    if "%s" in heading:
+        heading = heading % name
+    prompt_text = prompt or MANUAL_PROMPT
+    lines = ["", "=" * 72, heading, "  %s" % detail, "=" * 72]
     for idx, step in enumerate(steps, 1):
         lines.append("  %d. %s" % (idx, step))
     lines.append("")
     lines.append("  rerun: " + (rerun if rerun is not None else ctx.rerun_command() + " to resume"))
+    lines.append("  " + prompt_text)
     lines.append("=" * 72)
     print("\n".join(lines), flush=True)
 
@@ -1612,7 +1853,7 @@ def check_terminal_launch(ctx):
     target = ctx.target_user()
     if target is None:
         return False, "target user unresolved"
-    key = resolve_key_path()
+    key = resolve_key_path(ctx.state)
     if forward_present(ctx.adb, SSH_PORT):
         ok, detail = ssh_probe(key, timeout=8)
         if ok:
@@ -1623,6 +1864,14 @@ def check_terminal_launch(ctx):
     if nodes:
         return True, "terminal prompt 'droid@' visible"
     return False, "terminal prompt 'droid@' not visible yet"
+
+
+def is_download_waiting(taps_made, install_tapped, dump_failures, prompt_nodes):
+    """True only when ALL hold: >=1 consent tap this invocation, the last
+    tapped needle was Install (case-insensitive), zero UI dump failures at the
+    deadline, and no droid@ prompt node is visible."""
+    return bool(taps_made and int(taps_made) >= 1 and install_tapped
+                and dump_failures == 0 and not prompt_nodes)
 
 
 def run_terminal_launch(ctx):
@@ -1649,6 +1898,9 @@ def run_terminal_launch(ctx):
 
     deadline = time.time() + ctx.ui_timeout
     dump_failures = 0
+    taps_made = 0
+    last_tap_needle = None
+    download_wait_extended = False
     while time.time() < deadline:
         nodes, _rc = ui_find(ctx.adb.path, target, contains="droid@")
         if nodes:
@@ -1664,6 +1916,12 @@ def run_terminal_launch(ctx):
             except UiStepError as exc:
                 log("first-launch: %s" % exc)
                 return ("manual", "automatic consent tap failed (%s)" % exc, steps)
+            taps_made += 1
+            last_tap_needle = needle
+            if needle.strip().lower() == "install" and not download_wait_extended:
+                download_wait_extended = True
+                if ctx.download_wait > 0:
+                    deadline = max(deadline, time.time() + ctx.download_wait)
             time.sleep(1.0)
             continue
         # Distinguish "no consent yet" from "uiautomator cannot dump at all".
@@ -1679,6 +1937,13 @@ def run_terminal_launch(ctx):
     nodes, _rc = ui_find(ctx.adb.path, target, contains="droid@")
     if nodes:
         return ("done", "terminal prompt 'droid@' visible")
+    install_tapped = bool(last_tap_needle and last_tap_needle.strip().lower() == "install")
+    if is_download_waiting(taps_made, install_tapped, dump_failures, nodes):
+        return (
+            "waiting",
+            "the ~607 MB image is still downloading; the consent dialogs were accepted (%d tap(s))" % taps_made,
+            list(DOWNLOAD_WAIT_STEPS),
+        )
     return (
         "manual",
         "first-launch UI did not finish within %ds (this timeout only covers consent appearance, not the ~607 MB download)" % int(ctx.ui_timeout),
@@ -1749,7 +2014,7 @@ def run_terminal_settings(ctx):
 # phase: ssh-key
 # ---------------------------------------------------------------------------
 def check_ssh_key(ctx):
-    key = resolve_key_path()
+    key = resolve_key_path(ctx.state)
     pub = key + ".pub"
     if os.path.isfile(key) and os.path.isfile(pub) and os.path.getsize(pub) > 20:
         ctx.state["key_path"] = key
@@ -1758,7 +2023,7 @@ def check_ssh_key(ctx):
 
 
 def run_ssh_key(ctx):
-    key = resolve_key_path()
+    key = resolve_key_path(ctx.state)
     created = ensure_keypair(key)
     pub = Path(key + ".pub")
     if not (os.path.isfile(key) and pub.is_file()):
@@ -1779,11 +2044,14 @@ def _bootstrap_remote(ctx, key):
     for name in ("vm-bootstrap.sh", "vm-install-docker.sh", "vm-diagnose-docker.sh"):
         if not scp_to(key, SCRIPTS / name, "~/"):
             raise PixelError("scp of %s to the VM failed" % name)
-    res = remote_long_run(key, "bootstrap", 'set -e\nbash "$HOME/vm-bootstrap.sh"\n', timeout=600)
+    res = remote_long_run(
+        key, "bootstrap", 'set -e\nbash "$HOME/vm-bootstrap.sh"\n',
+        timeout=BOOTSTRAP_TIMEOUT, progress=heartbeat_progress(BOOTSTRAP_LABEL),
+    )
     tail = (res.get("log") or "").strip()
     log("vm-bootstrap.sh in VM (tail):\n" + "\n".join(tail.splitlines()[-20:]))
     if res.get("timed_out"):
-        raise PixelError("vm-bootstrap.sh still running in the VM after 600s (left running; rerun to verify)")
+        raise PixelError(remote_timeout_error(res, "vm-bootstrap.sh", "bootstrap", BOOTSTRAP_TIMEOUT, key))
     if res.get("rc") != 0:
         raise PixelError("vm-bootstrap.sh failed in the VM (exit %s): %s" % (res.get("rc"), tail[-300:]))
 
@@ -1835,7 +2103,7 @@ def ram_manual_steps(ctx):
 
 
 def check_vm_bootstrap(ctx):
-    key = resolve_key_path()
+    key = resolve_key_path(ctx.state)
     if not os.path.isfile(key):
         return False, "ssh key missing (%s)" % key
     fg_ok, fg_detail = require_foreground_user(ctx.adb, ctx.target_user())
@@ -1883,11 +2151,47 @@ def _typed_manual_lines(key, profile="guest", rerun=None):
     ]
 
 
+_SENTINEL_COUNTER = itertools.count(1)
+
+
+def new_sentinel_token():
+    """Per-invocation sentinel token (pid + counter + random suffix)."""
+    return "%d_%d_%s" % (os.getpid(), next(_SENTINEL_COUNTER), os.urandom(2).hex())
+
+
+def sentinel_command(cmd, token):
+    """Wrap a typed command so its exit status is echoed with a unique marker."""
+    return "%s; rc=$?; echo PIXNER_DONE_%s:$rc" % (cmd, token)
+
+
+def sentinel_marker(token):
+    return "PIXNER_DONE_%s:" % token
+
+
+def parse_sentinel(text, token):
+    """Return the rc from PIXNER_DONE_<token>:<rc> in `text`, or None."""
+    match = re.search(r"PIXNER_DONE_%s:(-?\d+)" % re.escape(token), text or "")
+    return int(match.group(1)) if match else None
+
+
+def sentinel_from_nodes(nodes, token):
+    return parse_sentinel("\n".join(_ui_text(n) for n in (nodes or [])), token)
+
+
 def _typed_bootstrap(ctx, key, target):
     """Type the key + sshd setup into the Terminal. Returns remaining manual
-    steps (list) on failure, or None once SSH works."""
+    steps (list) on failure, or None once SSH works.
+
+    Each command is sent with a unique completion sentinel
+    (`<cmd>; rc=$?; echo PIXNER_DONE_<token>:$rc`); completion is proven by the
+    sentinel line appearing in a UI dump, not by a fixed sleep or a visible
+    prompt. A nonzero rc stops the sequence and surfaces the failure.
+    """
     user = target if target is not None else 0
     manual = _typed_manual_lines(key, profile=ctx.profile, rerun=ctx.rerun_command())
+    if ctx.skip_ui:
+        # --skip-ui: zero UI calls on the typed-bootstrap path.
+        return manual
     pub_path = Path(key + ".pub")
     if not pub_path.is_file():
         raise PixelError("public key file %s missing" % pub_path)
@@ -1899,35 +2203,49 @@ def _typed_bootstrap(ctx, key, target):
         nodes, _rc = ui_find(ctx.adb.path, user, contains="droid@")
         return bool(nodes)
 
-    def send(line, settle):
+    def send(line):
         if not terminal_ready():
             raise TypedStepError("Terminal prompt 'droid@' is not visible; not typing blind")
-        argv = [sys.executable, str(SCRIPTS / "send-line.py"), "--adb", ctx.adb.path, "--user", str(user)]
+        argv = [sys.executable, str(SCRIPTS / "send-line.py"), "--adb", ctx.adb.path]
         if not keyboard_up(ctx.adb):
             argv.append("--focus")
         argv.append(line)
         proc = run_cmd(argv, timeout=150)
-        if proc.returncode != 0 and "--user" in (proc.stderr or "") and "unrecognized" in (proc.stderr or "").lower():
-            # Older send-line.py without --user: retry without it.
-            argv = [a for a in argv if a not in ("--user", str(user))]
-            proc = run_cmd(argv, timeout=150)
         if proc.returncode != 0:
             raise TypedStepError("send-line.py failed: %s" % ((proc.stderr or proc.stdout or "").strip()[-180:]))
-        time.sleep(settle)
+
+    def send_and_wait(line, timeout):
+        token = new_sentinel_token()
+        send(sentinel_command(line, token))
+        deadline = time.time() + timeout
+        while True:
+            nodes, _rc = ui_find(ctx.adb.path, user, contains=sentinel_marker(token))
+            rc = sentinel_from_nodes(nodes, token)
+            if rc is not None:
+                if rc != 0:
+                    raise TypedStepError("'%s' exited rc=%d (sentinel %s)" % (line, rc, token))
+                return
+            if time.time() >= deadline:
+                raise TypedStepError(
+                    "no completion sentinel for '%s' within %ds; not sending the next command" % (line, int(timeout)))
+            time.sleep(2.0)
 
     try:
-        send("mkdir -p ~/.ssh && echo %s > ~/.ssh/authorized_keys && chmod 600 ~/.ssh/authorized_keys" % pubtext, 3.0)
+        send_and_wait(
+            "mkdir -p ~/.ssh && echo %s > ~/.ssh/authorized_keys && chmod 600 ~/.ssh/authorized_keys" % pubtext,
+            30,
+        )
         for _ in range(3):
             ok, _detail = ssh_probe(key, timeout=8)
             if ok:
                 return None
             time.sleep(3)
-        send("sudo apt-get update", 25.0)
-        send("sudo apt-get install -y tmux openssh-server", 60.0)
-        send("sudo mkdir -p /run/sshd", 2.0)
-        send("echo Port 8022 | sudo tee /etc/ssh/sshd_config.d/8022.conf", 2.0)
-        send("sudo sshd -t", 3.0)
-        send("sudo systemctl restart ssh.service", 5.0)
+        send_and_wait("sudo apt-get update", 180)
+        send_and_wait("sudo apt-get install -y tmux openssh-server", 420)
+        send_and_wait("sudo mkdir -p /run/sshd", 30)
+        send_and_wait("echo Port 8022 | sudo tee /etc/ssh/sshd_config.d/8022.conf", 30)
+        send_and_wait("sudo sshd -t", 30)
+        send_and_wait("sudo systemctl restart ssh.service", 60)
     except (TypedStepError, PixelError) as exc:
         return ["(typed bootstrap stopped: %s)" % exc] + manual
     deadline = time.time() + 45
@@ -1940,7 +2258,7 @@ def _typed_bootstrap(ctx, key, target):
 
 
 def run_vm_bootstrap(ctx):
-    key = resolve_key_path()
+    key = resolve_key_path(ctx.state)
     if not os.path.isfile(key):
         raise PixelError("ssh key missing; ssh-key phase must run first")
     target = ctx.target_user()
@@ -1953,6 +2271,14 @@ def run_vm_bootstrap(ctx):
     if ok:
         log("vm-bootstrap: SSH already reachable (%s); provisioning over SSH" % detail)
     else:
+        if ctx.skip_ui:
+            # --skip-ui: never touch the UI on the typed-bootstrap path.
+            log("vm-bootstrap: SSH not reachable (%s) and --skip-ui is set; typed path is manual only" % detail)
+            return (
+                "manual",
+                "SSH is not reachable and --skip-ui is set: type the key/sshd lines in the Terminal, then rerun",
+                _typed_manual_lines(key, profile=ctx.profile, rerun=ctx.rerun_command()),
+            )
         log("vm-bootstrap: SSH not reachable (%s); trying the typed-Terminal path" % detail)
         remaining = _typed_bootstrap(ctx, key, target)
         if remaining is not None:
@@ -1974,7 +2300,7 @@ def run_vm_bootstrap(ctx):
 # phase: docker
 # ---------------------------------------------------------------------------
 def check_docker(ctx):
-    key = resolve_key_path()
+    key = resolve_key_path(ctx.state)
     fg_ok, fg_detail = require_foreground_user(ctx.adb, ctx.target_user())
     if not fg_ok:
         return False, fg_detail
@@ -1995,7 +2321,7 @@ def check_docker(ctx):
 
 
 def run_docker(ctx):
-    key = resolve_key_path()
+    key = resolve_key_path(ctx.state)
     target = ctx.target_user()
     fg_ok, fg_detail = require_foreground_user(ctx.adb, target)
     if not fg_ok:
@@ -2009,20 +2335,26 @@ def run_docker(ctx):
         if not scp_to(key, SCRIPTS / name, "~/"):
             raise PixelError("scp of %s to the VM failed" % name)
 
-    res = remote_long_run(key, "docker-diagnose", 'set -e\nbash "$HOME/vm-diagnose-docker.sh"\n', timeout=180)
+    res = remote_long_run(
+        key, "docker-diagnose", 'set -e\nbash "$HOME/vm-diagnose-docker.sh"\n',
+        timeout=DIAGNOSE_TIMEOUT, progress=heartbeat_progress(DIAGNOSE_LABEL),
+    )
     tail = (res.get("log") or "").strip()
     log("vm-diagnose-docker.sh (tail):\n" + "\n".join(tail.splitlines()[-12:]))
     if res.get("timed_out"):
-        raise PixelError("vm-diagnose-docker.sh did not finish within 180s (still running in the VM; rerun)")
+        raise PixelError(remote_timeout_error(res, "vm-diagnose-docker.sh", "docker-diagnose", DIAGNOSE_TIMEOUT, key))
     if res.get("rc") != 0 or "DOCKER_KERNEL_OK" not in tail:
         bad = [l for l in tail.splitlines() if "DOCKER_KERNEL" in l or l.startswith("MISS") or l.startswith("FAIL")]
         raise PixelError("Docker prerequisites missing (no DOCKER_KERNEL_OK): " + (" | ".join(bad) or tail[-200:])[:300])
 
-    res = remote_long_run(key, "docker-install", 'set -e\nbash "$HOME/vm-install-docker.sh"\n', timeout=900)
+    res = remote_long_run(
+        key, "docker-install", 'set -e\nbash "$HOME/vm-install-docker.sh"\n',
+        timeout=INSTALL_TIMEOUT, progress=heartbeat_progress(INSTALL_LABEL),
+    )
     tail = (res.get("log") or "").strip()
     log("vm-install-docker.sh (tail):\n" + "\n".join(tail.splitlines()[-12:]))
     if res.get("timed_out"):
-        raise PixelError("vm-install-docker.sh still running in the VM after 900s (left running; rerun to verify)")
+        raise PixelError(remote_timeout_error(res, "vm-install-docker.sh", "docker-install", INSTALL_TIMEOUT, key))
     if res.get("rc") != 0:
         raise PixelError("vm-install-docker.sh failed in the VM (exit %s): %s" % (res.get("rc"), tail[-300:]))
 
@@ -2147,10 +2479,96 @@ def run_charge_limit(ctx):
 
 
 # ---------------------------------------------------------------------------
+# phase: persistence
+# ---------------------------------------------------------------------------
+PERSISTENCE_SERVICES_CMD = (
+    'for u in ssh docker; do printf "PIXNER[%s] enabled=%s active=%s\\n" "$u" '
+    '"$(systemctl is-enabled $u 2>&1)" "$(systemctl is-active $u 2>&1)"; done'
+)
+SERVICE_UNITS = ("ssh", "docker")
+
+
+def parse_service_states(text):
+    """Parse PIXNER[unit] enabled=X active=Y lines into a dict."""
+    states = {}
+    for line in (text or "").splitlines():
+        match = re.match(r"^\s*PIXNER\[(\w+)\]\s+enabled=(\S+)\s+active=(\S+)\s*$", line)
+        if match:
+            states[match.group(1)] = {"enabled": match.group(2), "active": match.group(3)}
+    return states
+
+
+def parse_persistence_services(text):
+    """Precise service check: ssh.service and docker.service must be exactly
+    enabled=active; disabled/missing/other values are False."""
+    states = parse_service_states(text)
+    bad = []
+    for unit in SERVICE_UNITS:
+        rec = states.get(unit)
+        if rec is None:
+            bad.append("%s.service missing from systemctl output" % unit)
+        elif rec["enabled"] != "enabled":
+            bad.append("%s.service is enabled=%s (need enabled)" % (unit, rec["enabled"]))
+        elif rec["active"] != "active":
+            bad.append("%s.service is active=%s (need active)" % (unit, rec["active"]))
+    if bad:
+        return False, "; ".join(bad)
+    return True, "ssh.service and docker.service are enabled and active"
+
+
+def check_persistence(ctx):
+    """Read-only postcondition after the owner restart: SSH works AND VM RAM
+    is sufficient AND the Docker daemon responds AND ssh.service +
+    docker.service are both enabled and active."""
+    key = resolve_key_path(ctx.state)
+    if not os.path.isfile(key):
+        return False, "ssh key missing (%s)" % key
+    if ctx.adb is None:
+        return False, "adb not initialised"
+    if not forward_present(ctx.adb, SSH_PORT):
+        return False, "no adb forward tcp:%d" % SSH_PORT
+    ok, detail = ssh_probe(key)
+    if not ok:
+        return False, detail
+    ram_ok, ram_detail = vm_ram_ok(key)
+    if not ram_ok:
+        return False, "ssh works but %s" % ram_detail
+    proc = ssh_exec(key, "docker info --format '{{.ServerVersion}}'", timeout=25)
+    if proc.returncode != 0 or not (proc.stdout or "").strip():
+        tail = ((proc.stderr or proc.stdout or "").strip().splitlines() or ["no output"])[-1]
+        return False, "docker daemon does not answer: " + tail[:140]
+    svc = ssh_exec(key, PERSISTENCE_SERVICES_CMD, timeout=25)
+    if svc.returncode != 0:
+        tail = ((svc.stderr or svc.stdout or "").strip().splitlines() or ["no output"])[-1]
+        return False, "could not read service state: " + tail[:140]
+    svc_ok, svc_detail = parse_persistence_services(svc.stdout or "")
+    if not svc_ok:
+        return False, svc_detail
+    return True, "ssh up; %s; docker daemon answers; ssh + docker services enabled and active" % ram_detail
+
+
+def run_persistence(ctx):
+    """Owner-observed restart + lock-screen sequence; cannot be automated."""
+    detail = (
+        "persistence is proven by the owner restarting Terminal, locking the screen ~2 minutes, "
+        "unlocking and confirming the Terminal prompt is still responsive"
+    )
+    steps = [
+        "On the phone force-stop Terminal from Android Settings (Apps -> Terminal -> Force stop), "
+        "or fully close Terminal and restart the VM.",
+        "Relaunch Terminal and wait for the droid@...:~$ prompt.",
+        "Lock the phone screen and leave it for about 2 minutes.",
+        "Unlock the phone, open Terminal and confirm the prompt is still responsive.",
+        "Never tap 'Remove guest'. Then press Enter here or rerun setup to verify SSH, RAM, Docker and both services.",
+    ]
+    return ("manual", detail, steps)
+
+
+# ---------------------------------------------------------------------------
 # phase: verify
 # ---------------------------------------------------------------------------
 def run_verify(ctx):
-    key = resolve_key_path()
+    key = resolve_key_path(ctx.state)
     target = ctx.target_user()
     if target is None:
         raise PixelError("target user unresolved")
@@ -2190,7 +2608,8 @@ PHASE_SPECS = {
     "vm-bootstrap": {"depends": ("preflight", "ssh-key"), "check": check_vm_bootstrap, "run": run_vm_bootstrap},
     "docker": {"depends": ("preflight", "vm-bootstrap"), "check": check_docker, "run": run_docker},
     "charge-limit": {"depends": ("preflight", "profile-resolve"), "check": check_charge_limit, "run": run_charge_limit},
-    "verify": {"depends": ("preflight", "terminal-enable", "ssh-key", "vm-bootstrap", "docker"), "always": True, "check": None, "run": run_verify},
+    "persistence": {"depends": ("preflight", "profile-resolve"), "check": check_persistence, "run": run_persistence},
+    "verify": {"depends": ("preflight", "terminal-enable", "ssh-key", "vm-bootstrap", "docker", "persistence"), "always": True, "check": None, "run": run_verify},
 }
 
 
@@ -2205,15 +2624,20 @@ def apply_outcome(ctx, name, outcome, unresolved):
         log("PHASE %s: SKIPPED — %s" % (name, outcome[1]))
         return
     detail, steps = outcome[1], outcome[2]
+    waiting = kind == "waiting"
     mark(ctx, name, "manual", detail[:300])
-    log("PHASE %s: MANUAL ACTION NEEDED — %s" % (name, detail))
-    print_manual(ctx, name, detail, steps)
+    if waiting:
+        log("PHASE %s: WAITING — %s" % (name, detail))
+        print_manual(ctx, name, detail, steps, title=WAITING_TITLE, prompt=WAITING_PROMPT)
+    else:
+        log("PHASE %s: MANUAL ACTION NEEDED — %s" % (name, detail))
+        print_manual(ctx, name, detail, steps)
     unresolved.add(name)
     if ctx.non_interactive:
         log("non-interactive: not prompting for owner action")
         return
     try:
-        input("Press Enter when the owner has finished the steps above (Ctrl-C to stop)... ")
+        input()
     except (EOFError, KeyboardInterrupt):
         return
     check = PHASE_SPECS[name].get("check")
@@ -2370,6 +2794,11 @@ DRY_PLAN = {
         "owner: bash scripts/set-charge-limit.sh --user 0",
         "poll adb shell dumpsys battery up to 30s for 'Charging policy: 2' (warn if still transitioning)",
     ],
+    "persistence": [
+        "owner: force-stop Terminal (or fully close/restart the VM), relaunch Terminal, lock screen ~2 minutes, unlock, confirm the droid@...:~$ prompt",
+        "postcondition (read-only): ssh works + free -m >= 3000 MB + docker info answers + systemctl is-enabled/is-active ssh and docker both enabled+active",
+        "non-interactive setup exits 2 at this phase by design (manual outcome)",
+    ],
     "verify": [
         "SSH_KEY=<key> GUEST_ID=<guest_id> SSH_PORT=8022 ADB=<adb> bash scripts/verify.sh  (must end 'verify: ALL CHECKS PASSED')",
     ],
@@ -2386,8 +2815,9 @@ def dry_run_setup(args):
         "[dry-run] pixner setup --profile %s" % profile,
         "[dry-run] no adb/ssh commands are executed; no device state, state file or log file is written",
         "[dry-run] state file (not written): %s" % state_path(),
-        "[dry-run] target user: %s   non_interactive=%s skip_ui=%s skip_docker=%s ui_timeout=%ss" % (
-            target, bool(args.non_interactive), bool(args.skip_ui), bool(args.skip_docker), int(args.ui_timeout)),
+        "[dry-run] target user: %s   non_interactive=%s skip_ui=%s skip_docker=%s ui_timeout=%ss download_wait=%ss" % (
+            target, bool(args.non_interactive), bool(args.skip_ui), bool(args.skip_docker), int(args.ui_timeout),
+            int(getattr(args, "download_wait", DEFAULT_DOWNLOAD_WAIT) or 0)),
         "[dry-run] planned phases:",
     ]
     for index, name in enumerate(PHASES, 1):
@@ -2419,7 +2849,6 @@ def cmd_verify(args):
     log.open(log_path)
     try:
         env = os.environ.copy()
-        env["SSH_KEY"] = resolve_key_path()
         env["SSH_PORT"] = str(SSH_PORT)
         try:
             env["ADB"] = find_adb()
@@ -2430,6 +2859,7 @@ def cmd_verify(args):
             state = load_state()
         except PixelError:
             state = None
+        env["SSH_KEY"] = resolve_key_path(state)
         profile = resolve_verify_profile(getattr(args, "profile", None), state)
         gid = args.guest_id
         if gid is None:
@@ -2579,9 +3009,11 @@ def cmd_doctor(args):
 
     add("pixner doctor — %s" % now_iso())
     sp = state_path()
+    doctor_state = None
     if sp.exists():
         try:
             st = load_state()
+            doctor_state = st
             add("state: %s (schema=%s profile_mode=%s target_user_id=%s guest_id=%s key_path=%s)" % (
                 sp, st.get("schema"), st.get("profile_mode"), st.get("target_user_id"),
                 st.get("guest_id"), st.get("key_path")))
@@ -2631,13 +3063,16 @@ def cmd_doctor(args):
                     add("battery: " + line.strip())
             forwards = adb.forward_list()
             add("forwards: " + (", ".join("%s->%s" % (l, r) for l, r in forwards) if forwards else "(none)"))
-            key = resolve_key_path()
+            key = resolve_key_path(doctor_state)
             if not os.path.isfile(key):
                 add("ssh: no key at %s (probe skipped)" % key)
             elif not any(l == "tcp:%d" % SSH_PORT for l, _r in forwards):
                 add("ssh: no adb forward tcp:%d present — probe skipped (doctor is read-only)" % SSH_PORT)
             else:
-                ok, detail = ssh_probe(key, timeout=10, allow_reset=False)
+                try:
+                    ok, detail = ssh_probe(key, timeout=10, allow_reset=False)
+                except PixelError as exc:
+                    ok, detail = False, str(exc)
                 ssh_ok = bool(ok)
                 add("ssh: %s — %s" % ("OK" if ok else "FAIL", detail))
                 if ok:
@@ -2900,7 +3335,7 @@ def _deploy_locked(args):
                      profile_switch_steps(profile) + ["Then rerun: " + deploy_rerun],
                      rerun=deploy_rerun)
         return 2
-    key = resolve_key_path()
+    key = resolve_key_path(state)
     if not os.path.isfile(key):
         raise PixelError("deploy preflight: ssh key %s not found — run setup first (python3 scripts/pixner.py setup --profile %s)" % (key, profile))
     if not adb.ensure_forward(SSH_PORT):
@@ -2919,7 +3354,7 @@ def _deploy_locked(args):
     tar_proc = run_bytes(deploy_tar_argv(src), timeout=180, env=tar_env)
     if tar_proc.returncode != 0 or not tar_proc.stdout:
         raise PixelError("tar failed: %s" % (tar_proc.stderr or b"").decode("utf-8", "replace")[-200:])
-    ssh_exec(key, "true", timeout=20)  # primes known_hosts / handles a stale entry
+    ssh_exec(key, "true", timeout=20)  # primes known_hosts (a host-key mismatch fails with the one-shot recovery command)
     unpack = run_bytes(ssh_base(key) + [SSH_TARGET, "mkdir -p %s && tar -xz -C %s" % (remote_dir, remote_dir)],
                        timeout=240, input=tar_proc.stdout)
     if unpack.returncode != 0:
@@ -2966,11 +3401,14 @@ def _deploy_locked(args):
     job = "deploy-" + name
     if compose:
         script = 'set -e\ncd "$HOME/apps/%s"\ndocker compose up -d --build\n' % name
-        res = remote_long_run(key, job, script, timeout=900)
+        res = remote_long_run(
+            key, job, script, timeout=DEPLOY_TIMEOUT,
+            progress=heartbeat_progress(deploy_label(name)),
+        )
         tail = (res.get("log") or "").strip()
         log("deploy: docker compose up output (tail):\n" + "\n".join(tail.splitlines()[-20:]))
         if res.get("timed_out"):
-            raise PixelError("docker compose up is still running in the VM after 900s (left running; check the VM and rerun)")
+            raise PixelError(remote_timeout_error(res, "docker compose up -d --build", job, DEPLOY_TIMEOUT, key))
         if res.get("rc") != 0:
             raise PixelError("docker compose up -d --build failed (exit %s): %s" % (res.get("rc"), tail[-300:]))
         mode = "compose"
@@ -2978,11 +3416,14 @@ def _deploy_locked(args):
     else:
         image = "pixner/%s" % name
         script = bare_docker_script(name, image, port, cport, has_env)
-        res = remote_long_run(key, job, script, timeout=900)
+        res = remote_long_run(
+            key, job, script, timeout=DEPLOY_TIMEOUT,
+            progress=heartbeat_progress(deploy_label(name)),
+        )
         tail = (res.get("log") or "").strip()
         log("deploy: docker build/run output (tail):\n" + "\n".join(tail.splitlines()[-20:]))
         if res.get("timed_out"):
-            raise PixelError("docker build/run is still running in the VM after 900s (left running; check the VM and rerun)")
+            raise PixelError(remote_timeout_error(res, "docker build/run", job, DEPLOY_TIMEOUT, key))
         if res.get("rc") != 0:
             raise PixelError("docker build/run failed (exit %s): %s" % (res.get("rc"), tail[-300:]))
         mode = "dockerfile"
@@ -3107,6 +3548,8 @@ def build_parser():
     setup.add_argument("--non-interactive", action="store_true", help="never prompt; manual phases fail closed (exit 2)")
     setup.add_argument("--ui-timeout", type=float, default=120.0,
                        help="seconds to wait for first-launch consent UI to appear (default 120; does not cover the download)")
+    setup.add_argument("--download-wait", type=float, default=DEFAULT_DOWNLOAD_WAIT,
+                       help="seconds to keep polling for the droid@ prompt after the Install consent tap (default 600)")
     setup.set_defaults(func=cmd_setup)
 
     verify = sub.add_parser("verify", help="delegate to scripts/verify.sh with profile/target env")

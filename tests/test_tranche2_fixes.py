@@ -305,6 +305,10 @@ if [[ "$cmd" == "free -m" ]]; then
   printf '              total        used        free\\nMem:           3875         100        3775\\n'
   exit 0
 fi
+if [[ "$cmd" == *"systemctl is-enabled"* ]]; then
+  printf 'PIXNER[ssh] enabled=enabled\\nPIXNER[docker] enabled=enabled\\n'
+  exit 0
+fi
 if [[ "$cmd" == *"tmux -V"* ]]; then
   echo "uid=1000(droid) gid=1000(droid) groups=1000(droid)"
   echo "tmux 3.5a"

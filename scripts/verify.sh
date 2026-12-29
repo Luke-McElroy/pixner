@@ -374,7 +374,7 @@ fi
 
 # --- 4b. report-only app settings (host cannot read them reliably) --------
 # These are NOT pass/fail checks and are excluded from the summary counts.
-note "INFORMATIONAL (not counted): Terminal 'Keep awake' is a Terminal-app setting the host cannot read reliably via adb — confirm it is ON in Terminal > settings (gear)."
+note "INFORMATIONAL (not counted): Terminal 'Keep awake' is a Terminal-app setting the host cannot read reliably via adb — confirm it is ON in Terminal > settings (gear); the setup 'persistence' phase (restart + lock screen) is the proof it survives."
 note "INFORMATIONAL (not counted): Terminal 'Port control' 8022 is a Terminal-app setting the host cannot read reliably via adb — the end-to-end proof is the SSH-over-adb-forward checks below."
 
 # --- 5. adb forward (only when the target profile is foreground) ----------
@@ -519,6 +519,29 @@ else
       expect_match "sshd effective PubkeyAuthentication yes" "${keyonly_out}" '^pubkeyauthentication yes$'
       expect_match "sshd effective PermitRootLogin no" "${keyonly_out}" '^permitrootlogin no$'
       expect_match "sshd effective AuthenticationMethods publickey" "${keyonly_out}" '^authenticationmethods publickey$'
+    fi
+
+    # --- 6b2. services enabled for autostart (defense in depth) -----------
+    # The setup `persistence` phase proves a restart+lock-screen cycle; this
+    # check makes a disabled unit a visible FAIL even on a one-off verify.
+    svc_rc=0
+    svc_out="$("${ssh_base[@]}" droid@127.0.0.1 'for u in ssh docker; do printf "PIXNER[%s] enabled=%s\n" "$u" "$(systemctl is-enabled $u 2>&1)"; done' 2>&1)" || svc_rc=$?
+    if [[ "${svc_rc}" -ne 0 ]]; then
+      fail "could not read service enablement (systemctl is-enabled ssh / docker, exit ${svc_rc})"
+      while IFS= read -r line; do
+        [[ -n "${line}" ]] && info "${line}"
+      done <<< "${svc_out}"
+    else
+      svc_out="$(printf '%s\n' "${svc_out}" | tr -d '\r')"
+      for unit in ssh docker; do
+        unit_state="$(printf '%s\n' "${svc_out}" | sed -n "s/^PIXNER\[${unit}\] enabled=//p" | head -n 1 | tr -d '[:space:]')"
+        if [[ "${unit_state}" == "enabled" ]]; then
+          pass "${unit}.service is enabled (autostarts on VM boot)"
+        else
+          fail "${unit}.service is not enabled (state=${unit_state:-missing}) — it will not autostart after a VM restart"
+          info "hint: inside the VM run: sudo systemctl enable ${unit}.service (then rerun verify; the setup 'persistence' phase proves it survives a restart)"
+        fi
+      done
     fi
 
     # --- 6c. VM RAM >= 3000 MB total (report actual) ----------------------
