@@ -1,262 +1,186 @@
-<img src="docs/assets/banner.svg" width="100%" alt="pixner — Your old Pixel is a server now. Docker on stock Android, private, no monthly bill.">
+<p align="center">
+  <img src="docs/assets/banner.svg" width="100%" alt="pixner: a terminal window over a dark grid, showing the words Your old Pixel is a server now. Docker on stock Android, private, no monthly bill.">
+</p>
 
-# pixner
+<h1 align="center">pixner</h1>
 
-**Turn an old Pixel into a private VPS — Docker on stock Android, no monthly bill.**
+<p align="center"><b>Your old Pixel is a server now.</b></p>
 
-€/$0 a month. You already own the phone, so the only running cost is the electricity it draws.
+<p align="center">Docker on stock Android &nbsp;·&nbsp; No root &nbsp;·&nbsp; No monthly bill</p>
 
-Instead of renting a server, plug a Pixel into USB power and let it host your
-containers. The phone's built-in **Linux Terminal** runs a Debian VM with SSH,
-tmux and Docker CE — no root, no custom ROM, no public IP.
+<p align="center">
+  <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-2dd4a7?style=flat&colorA=050b12&colorB=2dd4a7" alt="License: MIT"></a>
+  <a href="https://github.com/Luke-McElroy/pixner/actions/workflows/ci.yml"><img src="https://github.com/Luke-McElroy/pixner/actions/workflows/ci.yml/badge.svg" alt="CI status"></a>
+  <a href="#proof"><img src="https://img.shields.io/badge/Android_17_%C2%B7_Debian_13-arm64-2dd4a7?style=flat&colorA=050b12&colorB=1b7f6b" alt="Android 17, Debian 13 arm64"></a>
+  <a href="#proof"><img src="https://img.shields.io/badge/Docker_CE-29.10.2-2dd4a7?style=flat&colorA=050b12&colorB=3b82f6" alt="Docker CE 29.10.2"></a>
+</p>
 
-"VPS" here means *virtual private server*: the phone is the hardware, and the
-built-in Android Linux Terminal runs the Debian VM that behaves like the server
-you would otherwise rent. The caveats are listed under
-[Honest limits](#honest-limits).
+<p align="center">
+  <a href="#give-this-to-your-agent">Give this to your agent</a> &nbsp;·&nbsp;
+  <a href="#how-it-works">How it works</a> &nbsp;·&nbsp;
+  <a href="#proof">Proof</a> &nbsp;·&nbsp;
+  <a href="#check-this-repo-yourself">Check it yourself</a> &nbsp;·&nbsp;
+  <a href="#explore-the-repo">Explore the repo</a>
+</p>
 
-## Cloud VPS vs pixner
+pixner turns a spare Pixel into a private Docker server. The phone's built-in
+**Linux Terminal** runs a Debian VM with SSH and Docker CE, and your computer
+reaches it over the USB cable. A separate **Guest profile** holds the server,
+so your owner profile stays clean. That is the recommended setup.
 
-| | Typical cloud VPS | pixner |
-|---|---|---|
-| Cost | ~€4–6 a month, ~€50–70 a year | €/$0 a month, electricity only |
-| Hardware | someone else's computer | an old Pixel you already own |
-| Where it runs | a datacenter | on your desk, plugged into USB |
-| Your data | on rented disks | stays on your desk |
-| Access | public IP, reachable from anywhere | USB cable from your computer |
-| Bring-up | dashboard, then an SSH key | one guided command |
-| Uptime | datacenter SLA, remote power control | one phone, one cable |
+No root, no bootloader unlock, no custom ROM. No public IP: access is the USB
+cable from your computer. No telemetry, and no account to create.
 
-Plainly: a cloud VPS is the better tool if you need a public IP, an uptime
-guarantee or access while you are away from your desk. pixner is for the
-workloads you want to run at home, on hardware you can see.
+> **What it does not do.** The phone stays plugged in, and in guest mode the
+> Guest profile has to stay in the foreground with Terminal running. A cold
+> boot needs the owner to unlock the phone first. `--profile owner` is built
+> but not yet validated on hardware. UI automation is best-effort: when a
+> screen is ambiguous, the script stops and prints the exact taps.
+> [The full list of limits](docs/runbook.md#15-guardrails-repeat).
 
-## What you get
+## Give this to your agent
 
-- **Docker on stock Android.** Docker CE runs inside the Debian VM of the
-  phone's built-in Linux Terminal. No root, no custom ROM, no bootloader unlock.
-- **SSH from your computer.** `adb forward` over USB → Terminal "Port control"
-  → sshd inside the VM on port 8022, key-only.
-- **A separate Guest profile holds the server.** The owner profile stays clean,
-  and USB debugging stays owner-only (stock Android does not allow it anywhere
-  else).
-- **80% charge limit for a phone that lives plugged in.** The native Android
-  limit holds the battery at 80% on AC. The keys are per user, so the script
-  sets them on both the owner profile and the Guest.
-- **Survives reboots and power cycles.** The Guest profile, the VM disk, the
-  SSH setup and the Docker autostart all come back. tmux sessions do not
-  (resume with `tmux new -As dev`).
-- **Guided setup that pauses.** When a screen needs a person, the script stops,
-  prints the exact taps, and resumes from the same phase when you rerun it.
-- **A menu for the rest.** `python3 scripts/pixner-tui.py` gives you status,
-  Setup, Verify, Doctor and Deploy.
-- **tmux inside the VM**, so a dropped SSH session does not kill your work.
+The easiest way in is through a coding agent. Copy a prompt, paste it to
+yours, and it reads this repo's docs and does the work. Each prompt below is
+self-contained.
 
-## Quickstart
+| You want to | Prompt |
+| --- | --- |
+| Turn my old Pixel into a server | [Set up (guest)](#set-up-guest) |
+| Use a fresh Google account instead | [Set up (owner)](#set-up-owner) |
+| Deploy my app on it | [Deploy an app](#deploy-an-app) |
+| Just check if my phone can do this | [Check my phone first](#check-my-phone-first) |
 
-Prerequisites: a Pixel with the Linux Terminal feature (Android 15+), a
-data-capable USB cable, and a computer with Python 3 and `adb`. On the phone:
-unlock it, enable USB debugging in the owner profile, accept the RSA prompt.
-The script guides the rest.
+<a id="set-up-guest"></a>
+
+**Set up (guest)**
+
+```text
+Turn my old Pixel into a Docker server with pixner. Clone https://github.com/Luke-McElroy/pixner and read AGENTS.md before you touch the phone. From the repo root, run `python3 scripts/pixner.py setup --profile guest`. When it exits 2, tell me exactly which taps you need from me, wait until I have done them, then rerun the same command to resume. Do not stop until `python3 scripts/pixner.py verify` ends with the line `verify: ALL CHECKS PASSED`, and quote that tail verbatim instead of summarizing it. Never remove or delete any user profile. Never print or record the device serial. Report the guest id, the Docker version, and anything that blocked you.
+```
+
+<a id="set-up-owner"></a>
+
+**Set up (owner)**
+
+```text
+Set up pixner on a phone with a fresh Google account, in owner mode. Clone https://github.com/Luke-McElroy/pixner and read AGENTS.md first. From the repo root, run `python3 scripts/pixner.py setup --profile owner`. When it exits 2, tell me exactly which taps you need from me, wait until I have done them, then rerun the same command to resume. This mode is unvalidated on hardware: report blockers honestly instead of working around them. Never remove or delete any user profile, and never print or record the device serial. Finish by quoting the tail of `python3 scripts/pixner.py verify`, which should end with `verify: ALL CHECKS PASSED`.
+```
+
+<a id="deploy-an-app"></a>
+
+**Deploy an app**
+
+```text
+Deploy my app on a Pixel that pixner has already set up. Clone https://github.com/Luke-McElroy/pixner and read docs/run-your-app.md. From the repo root, run `python3 scripts/pixner.py deploy --dir <my-app> --port <port-8024-or-higher>`. Build natively for arm64 on the phone. Never print the values in any .env file. Show me the health-check output from inside the VM and from the host. If a step needs a tap from me, tell me exactly which one and wait.
+```
+
+<a id="check-my-phone-first"></a>
+
+**Check my phone first**
+
+```text
+Check whether my phone can run pixner, read-only. Clone https://github.com/Luke-McElroy/pixner and read AGENTS.md. Run `bash scripts/host-check.sh` and `python3 scripts/pixner.py doctor`, and change nothing on the phone: no profile changes, no settings writes, no installs. Report whether the Linux Terminal package is present, the Android version, which profile is in the foreground, and the battery state. Do not print the device serial.
+```
+
+**You will know it worked when your agent:**
+
+- quotes the final line `verify: ALL CHECKS PASSED` from `verify`, not a summary of it;
+- logs in over SSH as `droid` on port 8022 with a key, and a password attempt is refused;
+- runs `docker run --rm hello-world` inside the VM and it passes;
+- shows the battery holding near 80% with `Charging policy 2` while the Guest profile is in the foreground (guest mode).
+
+**Prefer to run it yourself?** You need a Pixel with the Linux Terminal
+feature (Android 15+), a data-capable USB cable, and a computer with Python 3
+and `adb` (the scripts look for it, and tell you how to install it if it is
+missing). On the phone: unlock it, enable USB debugging in the owner profile,
+accept the RSA prompt.
 
 ```bash
 git clone https://github.com/Luke-McElroy/pixner.git && cd pixner
-python3 scripts/pixner-tui.py        # menu: status, Setup, Verify, Doctor, Deploy
-python3 scripts/pixner.py verify     # prove it end to end
+python3 scripts/pixner-tui.py                    # menu: status, Setup, Verify, Doctor, Deploy
+python3 scripts/pixner.py setup --profile guest  # the same bring-up without the menu
 ```
 
-Prefer the plain CLI? `python3 scripts/pixner.py setup --profile guest` runs
-the same bring-up without the menu.
+Exit code `2` is not a failure. It means a screen needs a person: do the
+printed **OWNER ACTION** steps on the phone, then rerun the same command to
+resume from the same phase.
 
-## Honest limits
+## How it works
 
-- **Access is over the USB cable from your computer.** The VM sits behind
-  Android's NAT with a private `10.x` address that changes every boot; it is
-  not reachable from the LAN, and it has no public IP.
-- **It is not a datacenter.** No public IP, no SLA, no remote power control:
-  one phone on one cable, with your computer as the gateway.
-- **The phone stays plugged in.** In guest mode the Guest profile must stay in
-  the foreground with Terminal open and the VM running.
-- **A cold boot needs a person.** After a power cut the owner unlocks the phone
-  first, switches to the Guest profile and opens Terminal. The scripts recreate
-  the `adb forward` themselves.
-- **The VM disk can be lost.** Removing or recreating the Guest profile destroys
-  it (never tap "Remove guest"). There is no undo.
-
-The longer list:
-
-- **Charge limit is 80% only**, and it is per-user (owner + Guest). A full
-  calibration charge happens roughly every 10th cycle by design, and charging
-  while the phone is powered off bypasses the limit. Arbitrary percentages
-  would need root.
-- **UI automation is best-effort.** The script reads the screen through
-  uiautomator and taps only unambiguous matches; when a screen is ambiguous it
-  stops and gives you exact manual steps.
-- **Docker needs the right kernel.** The preflight probes kernel capabilities;
-  if they are missing, setup stops with guidance (custom kernels are
-  unverified).
-- **`--profile owner` is built, pending a fresh-device replication run.** It is
-  not yet validated on hardware; guest mode is the proven default.
-
-## Prerequisites
-
-| Piece | What you need |
-|---|---|
-| Phone | A Pixel **with the Linux Terminal feature** (Android 15+, package `com.android.virtualization.terminal`). The setup preflight detects a phone without it and stops with guidance. Verified baseline: Pixel 6, stock Android 17, build `CP3A.261005.002.A2`, unrooted. |
-| Cable | A data-capable USB cable. USB is the only network path to the VM, and the phone stays plugged in. |
-| Computer | macOS or Linux with Python 3 (standard library only) and `adb` (Android platform-tools). The scripts locate `adb` for you, or tell you how to install it / set `ADB=`. |
-| Phone state | Phone unlocked, USB debugging enabled in the owner profile, RSA prompt accepted. |
-| Network | The phone needs internet for the Debian VM image download, `apt` and Docker pulls. |
-
-That is the whole phone-side setup: **enable USB debugging, unlock, accept the
-RSA prompt — the script handles the rest, and pauses with exact steps if a
-screen needs your tap.**
-
-## How setup works
-
-`setup` runs ten resumable phases, checking each phase's postcondition before
-skipping it on a rerun:
-
-```
-preflight → profile-resolve → terminal-enable → terminal-first-launch →
-terminal-settings → ssh-key → vm-bootstrap → docker → charge-limit → verify
+```text
+your computer ──usb/adb──> Pixel (Guest or owner) ──> Debian VM ──> Docker ──> your app
 ```
 
-Options: `--guest-id N`, `--skip-ui`, `--skip-docker`, `--dry-run`,
-`--non-interactive`.
+1. **Profile.** Setup creates a persistent Guest profile and enables the Linux Terminal package for it. USB debugging stays on the owner profile, which is the only place stock Android allows it.
+2. **VM.** The first launch of Terminal downloads the ~607 MB Debian image and boots it. The owner accepts the install consent once.
+3. **Access.** The VM runs sshd on port 8022, key-only. Terminal's Port control plus `adb forward` puts it on `127.0.0.1:8022` on your computer.
+4. **Apps.** `deploy` syncs a directory over SSH, builds it natively for arm64, and forwards a port from 8024 up.
 
-**When a screen needs your fingers**, the script prints a numbered
-**OWNER ACTION** block (switch profile, accept the first-run prompts, set
-Terminal memory/Keep awake/Port control), exits with code **2**, and waits. Do
-the steps, then **rerun the same command to resume** — completed phases are
-skipped. Progress lives in `~/.local/state/pixner/state.json` (outside the
-repo). Exit codes: `0` done, `1` failure, `2` manual action needed.
+The full runbook, with output samples and error signatures, is
+[docs/runbook.md](docs/runbook.md).
 
-**Exit code 2** does not mean something broke: it means a person is needed.
-Rerun the same command after the taps.
+| | Cloud VPS | pixner |
+| --- | --- | --- |
+| Cost | ~€4–6 a month, ~€50–70 a year | €0 marginal: a phone you own, plus the electricity it draws |
+| Access | public IP, reachable from anywhere | USB cable from your computer |
+| Uptime | datacenter SLA | one phone, one cable |
 
-`--profile owner` targets user 0 directly — the fast path for a phone with a
-**fresh Google account** (no separate Guest profile). It is **built, pending a
-fresh-device replication run** and is not yet validated on hardware; guest mode
-is the proven default and the only profile replicated twice on real hardware.
+A cloud VPS is the better tool if you need a public IP, an uptime guarantee,
+or access away from your desk. pixner is for workloads you want to run at
+home, on hardware you can see.
 
-`status` shows where a run stopped; `verify` re-runs the end-to-end checks;
-`doctor [--out FILE]` writes a redacted health snapshot (no serials, no keys).
+## Proof
 
-## Run your own app
+Everything below was run on one stock, unrooted Pixel 6 (Android 17, build
+`CP3A.261005.002.A2`).
 
-`deploy` syncs a directory over SSH (tar excluding `._*`, `.git`, `.env`),
-verifies the sha256 of the Compose file / Dockerfile, builds and starts it,
-adds an `adb forward`, tries the Terminal Port control entry with a guided
-fallback, and health-checks the app inside the VM and from the host.
+- **The bring-up replicated.** Guest mode was brought up end to end from scratch on fresh persistent Guests, twice.
+- **Docker runs.** Docker CE 29.10.2, with `docker run --rm hello-world` passing on arm64.
+- **The VM has room to work.** ~3.9 GB of RAM after the Terminal memory setting.
+- **A real API ran.** December 2026: ~49,500 requests over 4.5 hours of load with zero HTTP errors and zero timeouts, then a 41-hour idle soak. Details in [docs/run-your-app.md](docs/run-your-app.md).
+- **The battery held.** Level near 80% with `Charging policy 2`.
 
-```bash
-python3 scripts/pixner.py deploy --dir examples/hello-service --port 8023
+```text
+verify: ALL CHECKS PASSED
 ```
 
-Details in [`docs/run-your-app.md`](docs/run-your-app.md); the sample workload
-is [`examples/hello-service`](examples/hello-service/README.md).
+That is the last line `verify` printed on that phone.
 
-## How access works
+What it does not prove: owner mode is unvalidated, there is no uptime SLA, and
+one phone model was tested.
 
-```
-host (macOS/Linux)            phone (stock Android, no root)            Debian VM
-ssh -p 8022 droid@127.0.0.1 ─► adb forward tcp:8022 ─► Terminal "Port control" ─► sshd :8022
-```
+## Check this repo yourself
 
-- **USB only.** The VM is NAT-tethered behind Android: it gets a private `10.x`
-  address that changes every boot and is not reachable from the LAN. The path
-  is always `adb forward` + Terminal Port control + the USB cable.
-- **Ports must be ≥1024.** Terminal's Port control rejects lower ports, so
-  sshd listens on 8022 and app ports start at 8024 (8023 is the sample).
-- **Cold boot needs a person.** After a power-off the owner unlocks first
-  (file-based encryption), switches to the Guest profile and opens Terminal;
-  the scripts recreate the `adb forward` themselves.
-
-## Prefer to drive it yourself?
-
-Every step is also a standalone script with a human runbook: run
-`scripts/host-check.sh`, `scripts/setup-guest.sh`, `scripts/send-line.py`,
-`scripts/set-charge-limit.sh`, `scripts/verify.sh` and the VM-side scripts by
-hand. Follow [`AGENTS.md`](AGENTS.md) (the agent checklist, manual Phases 0–8)
-for the script-by-script path, or [`docs/runbook.md`](docs/runbook.md) for the
-full reasoning, output samples and error signatures.
-
-## Verified baseline
-
-Everything below was confirmed end-to-end on a real, stock, unrooted Pixel 6
-(2026-12-20; guest mode replicated on a fresh guest, real API run
-2026-12-26–27).
-
-| Layer | Verified state |
-|---|---|
-| Phone / OS | Pixel 6, stock Android 17, build `CP3A.261005.002.A2`, no root |
-| Server profile | Guest profile (type `full.GUEST`), `All guests ephemeral: false` → survives reboots until someone taps "Remove guest" |
-| Terminal app | `com.android.virtualization.terminal`, `installed=true enabled=1` for the guest user (`<guest_id>`) |
-| VM | Debian 13 (trixie) aarch64, kernel `6.12.93-android16`, systemd as PID 1, user `droid` (uid 1000) with passwordless sudo |
-| VM resources | Default ~959 MB RAM → raised via Terminal settings to ~3875 MB observed; Keep awake ON |
-| tmux | 3.5a |
-| SSH | sshd on `0.0.0.0:8022` and `[::]:8022`, key-only (`PasswordAuthentication no`); host side: Terminal Port control 8022 + `adb forward tcp:8022 tcp:8022`; `ssh -p 8022 -i ~/.ssh/id_ed25519_pixel droid@127.0.0.1` |
-| Kernel vs Docker | every required `CONFIG_*` present as `=y`; `unshare` pid/mnt/net/uts and veth create/delete pass |
-| Docker | Docker CE 29.10.2 from the official apt repo (iptables-legacy backend); `docker run --rm hello-world` pulls arm64 and prints "Hello from Docker!" |
-| Charge limit | per-user copies on both user 0 (owner) and the Guest profile; for each user `adaptive_charging_enabled=0` then `charge_optimization_mode=1` (the foreground user's copy governs charging). Holds at 80% on AC (`status 4`, `Charging state 4`, `Charging policy 2`); ~every 10th cycle does a full calibration charge |
-| Persistence | VM disk persists; sshd (enabled, Port 8022) and docker (enabled) autostart with the VM (verified via force-stop/relaunch); tmux sessions do not survive a VM stop; containers autostart only with `--restart unless-stopped` |
-| Networking | VM is NAT-tethered behind Android: private `10.x` address, changes each boot, not reachable from the LAN. The access path is USB `adb forward`; Tailscale in the VM is the documented remote/LAN option (not set up in the verified baseline) |
-
-## Documentation
-
-- [`docs/runbook.md`](docs/runbook.md) — the full human runbook: every step,
-  why it works that way, and the exact error signatures when it doesn't.
-- [`AGENTS.md`](AGENTS.md) — the agent-facing operating instructions, the fast
-  path, guardrails, failure-handling table and final verification commands.
-- [`docs/run-your-app.md`](docs/run-your-app.md) — deploying your own app +
-  Dockerfile onto an already-set-up phone: fast path, build for arm64, run,
-  expose to the host, verify.
-- [`examples/hello-service`](examples/hello-service/README.md) — the sample
-  Compose workload used by `deploy`.
-- [`SECURITY.md`](SECURITY.md) — threat notes for a private server on a phone.
-- [`CHANGELOG.md`](CHANGELOG.md) — what changed, and what is still unvalidated.
-
-## Repo layout
-
-```
-pixner/
-├── README.md                  this file
-├── AGENTS.md                  end-to-end instructions for an AI agent
-├── SECURITY.md                threat notes & secret-handling rules
-├── CHANGELOG.md               notable changes
-├── LICENSE                    MIT
-├── .gitignore                 keys, env files, screenshots, caches, local state
-├── .github/workflows/         CI: shellcheck, py_compile, unittests, gitleaks
-├── docs/
-│   ├── assets/                banner (SVG + PNG, 1280x640)
-│   ├── runbook.md             detailed human runbook
-│   └── run-your-app.md        agent handoff: deploy your own app on the phone
-├── examples/
-│   └── hello-service/         sample Compose workload (nginx on VM port 8023)
-├── scripts/
-│   ├── pixner.py              orchestrator: setup / verify / doctor / deploy / status
-│   ├── pixner-tui.py          menu wrapper: status dashboard, Setup, Verify, Doctor, Deploy
-│   ├── ui-tap.py              uiautomator dump / find / tap helper
-│   ├── find-adb.sh            locate adb ($ADB, PATH, SDK, Downloads)
-│   ├── host-check.sh          read-only preflight: 6 checks (device, users, Terminal, battery)
-│   ├── setup-guest.sh         create/reuse persistent Guest profile, enable Terminal
-│   ├── send-line.py           type one line into the Terminal app via adb
-│   ├── set-charge-limit.sh    native 80% charge limit on user 0 and the Guest
-│   ├── verify.sh              end-to-end re-verification
-│   ├── vm-bootstrap.sh        [in VM] tmux, openssh, key-only sshd on 8022, pubkey
-│   ├── vm-diagnose-docker.sh  [in VM] kernel capability probe for Docker
-│   └── vm-install-docker.sh   [in VM] Docker CE + iptables-legacy
-└── tests/                     device-free unittests (static checks + ui-tap)
+```sh
+python3 -m unittest discover tests
+python3 scripts/pixner.py setup --dry-run
+bash -n scripts/*.sh
 ```
 
-Host-side scripts: `pixner.py`, `pixner-tui.py`, `ui-tap.py`, `find-adb.sh`,
-`host-check.sh`, `setup-guest.sh`, `send-line.py`, `set-charge-limit.sh`,
-`verify.sh`. VM-side scripts (run inside the Debian VM, as `droid`):
-`vm-bootstrap.sh`, `vm-diagnose-docker.sh`, `vm-install-docker.sh`.
-`pixner.py`, `pixner-tui.py` and `ui-tap.py` use only the Python 3 standard
-library.
+These run without a phone. They do not prove that a given phone or a given
+agent will succeed; `verify` on hardware does.
+
+## Explore the repo
+
+- [AGENTS.md](AGENTS.md) — the agent checklist, the guardrails and the manual phases 0–8
+- [docs/runbook.md](docs/runbook.md) — every step, why it works that way, and the error signatures when it does not
+- [docs/run-your-app.md](docs/run-your-app.md) — deploying your own app onto a phone that is already set up
+- [examples/hello-service/README.md](examples/hello-service/README.md) — the sample workload: nginx on port 8023
+- [CHANGELOG.md](CHANGELOG.md) — what changed, and what is still unvalidated
+- [SECURITY.md](SECURITY.md) — threat notes and secret-handling rules for a server on a phone
+
+## Rules worth knowing
+
+- **Never remove the Guest profile.** The VM disk, the SSH keys and the Docker images live in it, and there is no undo.
+- **Charge limit is per-user.** The 80% limit is two settings keys per profile, and charging follows the copy belonging to the profile in the foreground.
+- **Docker only after the kernel gate.** Setup installs Docker only if the kernel probe passes; a custom guest kernel is unverified.
+- **Secrets stay out.** No device serials, keys, host usernames or screenshots in the repo, per [SECURITY.md](SECURITY.md).
 
 ## License
 
-MIT — see [`LICENSE`](LICENSE).
+MIT — see [LICENSE](LICENSE).
+
+## Community
+
+Bugs and requests in [issues](https://github.com/Luke-McElroy/pixner/issues).
