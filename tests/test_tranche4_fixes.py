@@ -317,7 +317,19 @@ class TestFastDoctor(unittest.TestCase):
         )
         self.assertEqual(rc, 0)
         self.assertIn("current user: 0", text)
-        self.assertIn("ssh: no adb forward tcp:8022 present", text)
+        # Environment-dependent branch: with a host key present doctor probes
+        # the forward; without one (CI runners) it reports the missing key.
+        # Either way ssh is down and the verdict below must say so.
+        self.assertTrue(
+            any(
+                s in text
+                for s in (
+                    "ssh: no adb forward tcp:8022 present",
+                    "ssh: no key at",
+                )
+            ),
+            text,
+        )
         self.assertNotIn("skipped (--fast)", text)
         lines = [l for l in text.strip().splitlines() if l.strip()]
         self.assertEqual(
