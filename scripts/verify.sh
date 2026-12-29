@@ -42,6 +42,9 @@ if [[ -z "${SSH_KEY:-}" ]]; then
   SSH_KEY="${SSH_KEY:-${HOME}/.ssh/id_ed25519_pixner}"
 fi
 GUEST_ID="${GUEST_ID:-}"
+# Profile mode: owner (user 0 only, skips all Guest discovery/checks) or guest.
+PROFILE="${PIXNER_PROFILE:-guest}"
+PIXNER_TARGET_USER="${PIXNER_TARGET_USER:-}"
 # PIXNER_OFFLINE is primary; PIXEL_VPS_OFFLINE is a legacy alias.
 PIXNER_OFFLINE="${PIXNER_OFFLINE:-${PIXEL_VPS_OFFLINE:-0}}"
 SSH_READY_BUDGET_SECONDS=60
@@ -72,6 +75,29 @@ expect_match() {
   else
     fail "${label} (pattern not found: ${pattern})"
   fi
+}
+
+case "${PROFILE}" in
+  guest|owner) ;;
+  *)
+    fail "PIXNER_PROFILE=${PROFILE} is invalid (want guest or owner)"
+    finish
+    ;;
+esac
+
+# connection_refused_hint — profile-aware instructions when the VM is not up.
+connection_refused_hint() {
+  info "hint: nothing is listening on the host-side forward — the VM (Terminal app) is not running."
+  info "      If the phone rebooted or the screen went off, that is expected and nothing was lost. On the phone:"
+  if [[ "${PROFILE}" == "owner" ]]; then
+    info "        1) unlock the phone"
+    info "        2) open Terminal and wait for the droid@...:~$ prompt"
+  else
+    info "        1) unlock the OWNER profile first (the Guest will not run until you do)"
+    info "        2) switch to the Guest profile (Quick Settings user tile)"
+    info "        3) open Terminal and wait for the droid@...:~\$ prompt"
+  fi
+  info "      then rerun: python3 scripts/pixner.py verify"
 }
 
 # --- 1. adb + single authorized device ------------------------------------
@@ -164,44 +190,69 @@ is_guest_id() {
   printf '%s' "${name}" | grep -qiE '^guest([[:space:]]|$)'
 }
 
-list_verbose="$(adb_shell cmd user list -v 2>/dev/null || true)"
-list_dump="$(adb_shell dumpsys user 2>/dev/null || true)"
-list_pm="$(adb_shell pm list users 2>/dev/null || true)"
-combined="${list_verbose}"$'\n'"${list_dump}"$'\n'"${list_pm}"
-
 guest_id_valid=0
-if [[ -n "${GUEST_ID}" ]]; then
-  if is_guest_id "${combined}" "${GUEST_ID}"; then
-    pass "Guest profile present: user ${GUEST_ID} (GUEST_ID override validated as a GUEST-type user)"
-    guest_id_valid=1
-  else
-    fail "GUEST_ID=${GUEST_ID} override is not a valid GUEST-type user on this device (missing, not a guest, or user listings unreadable) — refusing to trust it"
-    info "unset GUEST_ID to auto-detect, or run scripts/setup-guest.sh to get the real GUEST_ID=<n>"
-    GUEST_ID=""
-  fi
+TARGET_USER=""
+if [[ "${PROFILE}" == "owner" ]]; then
+  # Owner mode: validate user 0 only; never discover or check any Guest.
+  TARGET_USER=0
+  GUEST_ID=""
+  pass "profile mode: owner — validating user 0 only (all Guest discovery/checks skipped)"
 else
-  guest_ids="$(find_guest_ids "${combined}" || true)"
-  guest_count=0
-  if [[ -n "${guest_ids}" ]]; then
-    guest_count="$(printf '%s\n' "${guest_ids}" | awk 'NF > 0' | wc -l | tr -d ' ')"
-  fi
-  if [[ "${guest_count}" -eq 1 ]]; then
-    GUEST_ID="${guest_ids}"
-    guest_id_valid=1
-    pass "Guest profile present: user ${GUEST_ID}"
-  elif [[ "${guest_count}" -gt 1 ]]; then
-    GUEST_ID=""
-    fail "multiple GUEST-type users found (${guest_count}) — ambiguous; pass GUEST_ID=<n> explicitly (ids: $(printf '%s' "${guest_ids}" | tr '\n' ' ' | sed 's/ $//'))"
+  list_verbose="$(adb_shell cmd user list -v 2>/dev/null || true)"
+  list_dump="$(adb_shell dumpsys user 2>/dev/null || true)"
+  list_pm="$(adb_shell pm list users 2>/dev/null || true)"
+  combined="${list_verbose}"$'\n'"${list_dump}"$'\n'"${list_pm}"
+
+  if [[ -n "${GUEST_ID}" ]]; then
+    if is_guest_id "${combined}" "${GUEST_ID}"; then
+      pass "Guest profile present: user ${GUEST_ID} (GUEST_ID override validated as a GUEST-type user)"
+      guest_id_valid=1
+    else
+      fail "GUEST_ID=${GUEST_ID} override is not a valid GUEST-type user on this device (missing, not a guest, or user listings unreadable) — refusing to trust it"
+      info "unset GUEST_ID to auto-detect, or run scripts/setup-guest.sh to get the real GUEST_ID=<n>"
+      GUEST_ID=""
+    fi
   else
-    GUEST_ID=""
-    fail "no GUEST-type user found — run scripts/setup-guest.sh from the owner profile"
+    guest_ids="$(find_guest_ids "${combined}" || true)"
+    guest_count=0
+    if [[ -n "${guest_ids}" ]]; then
+      guest_count="$(printf '%s\n' "${guest_ids}" | awk 'NF > 0' | wc -l | tr -d ' ')"
+    fi
+    if [[ "${guest_count}" -eq 1 ]]; then
+      GUEST_ID="${guest_ids}"
+      guest_id_valid=1
+      pass "Guest profile present: user ${GUEST_ID}"
+    elif [[ "${guest_count}" -gt 1 ]]; then
+      GUEST_ID=""
+      fail "multiple GUEST-type users found (${guest_count}) — ambiguous; pass GUEST_ID=<n> explicitly (ids: $(printf '%s' "${guest_ids}" | tr '\n' ' ' | sed 's/ $//'))"
+    else
+      GUEST_ID=""
+      fail "no GUEST-type user found — run scripts/setup-guest.sh from the owner profile"
+    fi
+  fi
+
+  if [[ "${guest_id_valid}" -eq 1 ]]; then
+    if [[ -n "${PIXNER_TARGET_USER}" && "${PIXNER_TARGET_USER}" != "${GUEST_ID}" ]]; then
+      fail "PIXNER_TARGET_USER=${PIXNER_TARGET_USER} disagrees with the Guest user ${GUEST_ID} — refusing to guess"
+      GUEST_ID=""
+      guest_id_valid=0
+    else
+      TARGET_USER="${GUEST_ID}"
+    fi
   fi
 fi
 
 pkg_dump="$(adb_shell dumpsys package "${TERMINAL_PKG}" 2>/dev/null || true)"
 
-if [[ -n "${GUEST_ID}" && "${guest_id_valid}" -eq 1 ]]; then
-  user_state="$(printf '%s\n' "${pkg_dump}" | awk -v uid="${GUEST_ID}" '
+pkg_check_user=""
+if [[ "${PROFILE}" == "owner" ]]; then
+  pkg_check_user=0
+elif [[ -n "${GUEST_ID}" && "${guest_id_valid}" -eq 1 ]]; then
+  pkg_check_user="${GUEST_ID}"
+fi
+
+if [[ -n "${pkg_check_user}" ]]; then
+  user_state="$(printf '%s\n' "${pkg_dump}" | awk -v uid="${pkg_check_user}" '
     $0 ~ "^[[:space:]]*User " uid ":" { inside = 1; print; next }
     inside && $0 ~ "^[[:space:]]*User [0-9]+:" { inside = 0 }
     inside { print }
@@ -209,13 +260,21 @@ if [[ -n "${GUEST_ID}" && "${guest_id_valid}" -eq 1 ]]; then
   if [[ -n "${user_state}" ]] \
     && printf '%s\n' "${user_state}" | grep -Eq '(^|[[:space:]])installed=true([[:space:]]|$)' \
     && printf '%s\n' "${user_state}" | grep -Eq '(^|[[:space:]])enabled=1([[:space:]]|$)'; then
-    pass "terminal package installed=true enabled=1 for user ${GUEST_ID}"
+    if [[ "${PROFILE}" == "owner" ]]; then
+      pass "terminal package installed=true enabled=1 for user 0 (owner profile)"
+    else
+      pass "terminal package installed=true enabled=1 for user ${pkg_check_user}"
+    fi
   else
-    fail "terminal package not enabled for user ${GUEST_ID} (run scripts/setup-guest.sh)"
+    if [[ "${PROFILE}" == "owner" ]]; then
+      fail "terminal package not enabled for user 0 (owner profile); run scripts/pixner.py setup --profile owner"
+    else
+      fail "terminal package not enabled for user ${pkg_check_user} (run scripts/setup-guest.sh)"
+    fi
   fi
 
-  enabled_pkgs="$(adb_shell pm list packages --user "${GUEST_ID}" -e 2>/dev/null || true)"
-  expect_match "terminal package listed by pm list packages --user ${GUEST_ID} -e" \
+  enabled_pkgs="$(adb_shell pm list packages --user "${pkg_check_user}" -e 2>/dev/null || true)"
+  expect_match "terminal package listed by pm list packages --user ${pkg_check_user} -e" \
     "${enabled_pkgs}" "^package:${TERMINAL_PKG}\$"
 fi
 
@@ -225,6 +284,26 @@ if [[ -n "${term_version}" ]]; then
   pass "terminal version: ${term_version} (${TERMINAL_PKG})"
 else
   fail "could not read versionName for ${TERMINAL_PKG} from dumpsys package (unsupported device, or package absent)"
+fi
+
+# --- 2c. profile-bound SSH gate: target profile must be foreground --------
+# No adb forward and no SSH attempt are made when the target profile is not
+# the foreground user (the VM belongs to that profile).
+current_user="$(adb_shell am get-current-user 2>/dev/null | tr -d '[:space:]' || true)"
+foreground_ok=0
+if [[ -z "${TARGET_USER}" ]]; then
+  fail "target user is unknown — cannot prove the VM profile is foreground (no adb forward/SSH attempted)"
+elif [[ -n "${current_user}" && "${current_user}" == "${TARGET_USER}" ]]; then
+  foreground_ok=1
+  pass "foreground profile: user ${TARGET_USER} matches the target profile"
+else
+  fail "foreground user is ${current_user:-unknown} but the target profile is user ${TARGET_USER} — no adb forward/SSH attempted"
+  if [[ "${PROFILE}" == "owner" ]]; then
+    info "hint: on the phone unlock it (owner profile, user 0), open Terminal, then rerun: python3 scripts/pixner.py verify"
+  else
+    info "hint: unlock the OWNER profile first, then switch to the Guest profile (Quick Settings user tile),"
+    info "      open Terminal, then rerun: python3 scripts/pixner.py verify"
+  fi
 fi
 
 # --- 3. charge limit on user 0 and the Guest profile (if present) ---------
@@ -264,7 +343,6 @@ fi
 # The limit is proven only when the target profile is in the foreground, the
 # phone is on AC, and dumpsys battery reports `Charging policy: 2`. Missing AC
 # or an unreadable policy is a FAIL here, not a pass.
-current_user="$(adb_shell am get-current-user 2>/dev/null | tr -d '[:space:]' || true)"
 if [[ -n "${GUEST_ID}" && "${guest_id_valid}" -eq 1 ]]; then
   charge_target_user="${GUEST_ID}"
   charge_target_profile="Guest profile (user ${GUEST_ID})"
@@ -299,7 +377,10 @@ fi
 note "INFORMATIONAL (not counted): Terminal 'Keep awake' is a Terminal-app setting the host cannot read reliably via adb — confirm it is ON in Terminal > settings (gear)."
 note "INFORMATIONAL (not counted): Terminal 'Port control' 8022 is a Terminal-app setting the host cannot read reliably via adb — the end-to-end proof is the SSH-over-adb-forward checks below."
 
-# --- 5. adb forward -------------------------------------------------------
+# --- 5. adb forward (only when the target profile is foreground) ----------
+if [[ "${foreground_ok}" -ne 1 ]]; then
+  info "skipping adb forward and SSH checks: the target profile is not in the foreground (no SSH attempt made)"
+else
 # Remove first: a stale forward on the same local port would otherwise make
 # `adb forward` fail to bind/listen.
 "${ADB_BIN}" forward --remove "tcp:${SSH_PORT}" >/dev/null 2>&1 || true
@@ -367,7 +448,7 @@ else
         info "      'wc -c ~/.ssh/authorized_keys' (expect ~101 bytes), owner droid, mode 600"
         ;;
       *"Connection refused"*)
-        info "hint: nothing is listening on the host-side forward — the VM (Terminal app) is probably not running"
+        connection_refused_hint
         ;;
     esac
   else
@@ -417,9 +498,10 @@ else
           info "      'wc -c ~/.ssh/authorized_keys' (expect ~101 bytes), owner droid, mode 600"
           ;;
         *"Connection refused"*)
-          info "hint: nothing is listening on the host-side forward — the VM (Terminal app) is probably not running"
+          connection_refused_hint
           ;;
       esac
+      info "after a reboot: unlock the phone, open Terminal in the profile that runs the server, then rerun verify"
     fi
 
     # --- 6b. effective sshd config must be key-only ----------------------
@@ -454,6 +536,7 @@ else
       fail "VM RAM total ${ram_total} MB is below 3000 MB — set Memory size ~4 GB in Terminal settings and restart the VM"
     fi
   fi
+fi
 fi
 
 finish

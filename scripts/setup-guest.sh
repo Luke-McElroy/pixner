@@ -28,13 +28,48 @@
 #     (ephemeral=false) continues. Nothing is ever removed or created twice.
 #
 # Output: progress lines on stdout; the LAST line is always GUEST_ID=<n>.
+#
+# Usage:
+#   setup-guest.sh                 # auto-detect (fail if several GUEST-type users)
+#   setup-guest.sh --guest-id <n>  # explicit, validated GUEST-type user id
 set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 # shellcheck source=scripts/find-adb.sh
 source "${SCRIPT_DIR}/find-adb.sh"
+# shellcheck source=scripts/guest-common.sh
+source "${SCRIPT_DIR}/guest-common.sh"
 
 TERMINAL_PKG="com.android.virtualization.terminal"
+EXPLICIT_GUEST_ID=""
+while [[ $# -gt 0 ]]; do
+  case "$1" in
+    --guest-id)
+      if [[ $# -lt 2 ]]; then
+        printf 'setup-guest: --guest-id needs a value\n' >&2
+        exit 2
+      fi
+      EXPLICIT_GUEST_ID="$2"
+      shift 2
+      ;;
+    --guest-id=*)
+      EXPLICIT_GUEST_ID="${1#--guest-id=}"
+      shift
+      ;;
+    -h|--help)
+      printf 'usage: %s [--guest-id <n>]   (explicit id must be a validated GUEST-type user)\n' "$0"
+      exit 0
+      ;;
+    *)
+      printf 'setup-guest: unknown argument: %s\n' "$1" >&2
+      exit 2
+      ;;
+  esac
+done
+if [[ -n "${EXPLICIT_GUEST_ID}" ]] && ! [[ "${EXPLICIT_GUEST_ID}" =~ ^[0-9]+$ ]]; then
+  printf 'setup-guest: --guest-id must be a numeric user id, got "%s"\n' "${EXPLICIT_GUEST_ID}" >&2
+  exit 2
+fi
 
 if ! ADB_BIN="$(find_adb)"; then
   printf 'setup-guest: adb not found (set ADB=/path/to/adb or install platform-tools)\n' >&2
@@ -42,62 +77,6 @@ if ! ADB_BIN="$(find_adb)"; then
 fi
 
 adb_shell() { "${ADB_BIN}" shell "$@" | tr -d '\r'; }
-
-# find_guest_ids <listing> — print every distinct GUEST-type user id, sorted.
-#
-# Listings parsed (all carry `UserInfo{<id>:<name>:<flags> ...}` records):
-#   cmd user list -v   (flags/type field; best signal)
-#   dumpsys user       (same records, sometimes with type=full.GUEST)
-#   pm list users      (name only; fallback)
-# A record counts as GUEST when the literal token GUEST appears in its flags /
-# type (e.g. flags=...GUEST... or type=full.GUEST) or when its name is "Guest"
-# (the name `pm create-user --guest Guest` assigns, and what Settings uses).
-# The same user can appear in several listings; ids are de-duplicated.
-find_guest_ids() {
-  local listing="$1" line id name ids=""
-  while IFS= read -r line; do
-    [[ "${line}" == *"UserInfo{"* ]] || continue
-    id="$(printf '%s\n' "${line}" | sed -n 's/.*UserInfo{\([0-9][0-9]*\):.*/\1/p')"
-    [[ -n "${id}" ]] || continue
-    name="$(printf '%s\n' "${line}" | sed -n 's/.*UserInfo{[0-9][0-9]*:\([^:}]*\).*/\1/p')"
-    if [[ "${line}" == *GUEST* ]] || printf '%s' "${name}" | grep -qiE '^guest([[:space:]]|$)'; then
-      if ! printf '%s\n' "${ids}" | grep -qx "${id}"; then
-        if [[ -n "${ids}" ]]; then
-          ids="${ids}"$'\n'"${id}"
-        else
-          ids="${id}"
-        fi
-      fi
-    fi
-  done <<< "${listing}"
-  if [[ -n "${ids}" ]]; then
-    printf '%s\n' "${ids}" | sort -n
-  fi
-}
-
-# user_block <listing> <id> — print the lines of the record(s) for one user id
-# from a combined listing. A record starts at `UserInfo{<id>:` and runs until
-# the next `UserInfo{...` record, a blank line, or an unindented line (a new
-# section such as `Users:` / `UserManagerService:`), so dumpsys' indented
-# flags/type/state lines for that user are included but the next listing's
-# header is not.
-user_block() {
-  local listing="$1" id="$2"
-  printf '%s\n' "${listing}" | awk -v uid="${id}" '
-    index($0, "UserInfo{" uid ":") > 0 {
-      match($0, /^[[:space:]]*/); base = RLENGTH
-      inside = 1
-      print
-      next
-    }
-    inside {
-      if ($0 ~ /^[[:space:]]*$/) { inside = 0; next }
-      match($0, /^[[:space:]]*/); ind = RLENGTH
-      if (ind <= base || index($0, "UserInfo{") > 0) { inside = 0; next }
-      print
-    }
-  '
-}
 
 # classify_ephemeral <user block> <dumpsys user output>
 # Prints "true", "false" or "unknown". Strictly tri-state:
@@ -169,13 +148,22 @@ if [[ -n "${guest_ids}" ]]; then
   guest_count="$(printf '%s\n' "${guest_ids}" | awk 'NF > 0' | wc -l | tr -d ' ')"
 fi
 
-if [[ "${guest_count}" -gt 1 ]]; then
+if [[ -n "${EXPLICIT_GUEST_ID}" ]]; then
+  if ! is_guest_id "${combined}" "${EXPLICIT_GUEST_ID}"; then
+    printf 'setup-guest: --guest-id %s is not a valid GUEST-type user on this device (missing, not a guest, or user listings unreadable) — refusing to use it.\n' "${EXPLICIT_GUEST_ID}" >&2
+    printf 'setup-guest: no user was created, enabled, or removed. Inspect `cmd user list -v` / `dumpsys user`.\n' >&2
+    exit 1
+  fi
+  printf 'setup-guest: using explicit --guest-id %s (validated GUEST-type user)\n' "${EXPLICIT_GUEST_ID}"
+  guest_ids="${EXPLICIT_GUEST_ID}"
+  guest_count=1
+elif [[ "${guest_count}" -gt 1 ]]; then
   printf 'setup-guest: found %d GUEST-type users — ambiguous, refusing to guess which one is the server.\n' "${guest_count}" >&2
   while IFS= read -r id; do
     [[ -n "${id}" ]] && printf 'setup-guest:   user id=%s type=GUEST\n' "${id}" >&2
   done <<< "${guest_ids}"
   # shellcheck disable=SC2016 # literal $/backticks in single-quoted message
-  printf 'setup-guest: no user was created, enabled, or removed. Inspect `cmd user list -v` / `dumpsys user` and ask the owner which guest to use.\n' >&2
+  printf 'setup-guest: no user was created, enabled, or removed. Inspect `cmd user list -v` / `dumpsys user` and ask the owner which guest to use, then rerun with --guest-id <n>.\n' >&2
   exit 1
 fi
 

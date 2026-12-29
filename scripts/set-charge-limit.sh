@@ -37,16 +37,20 @@
 # Usage:
 #   set-charge-limit.sh              # user 0 AND the Guest profile (if present)
 #   set-charge-limit.sh --user <id>  # only that one user (explicit override)
+#   set-charge-limit.sh --guest-id <n>  # explicitly select one Guest among several
 #
 # Env overrides:
-#   GUEST_ID  guest user id if already known (default: auto-detect)
+#   GUEST_ID  guest user id if already known (default: auto-detect; ambiguity is refused)
 set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 # shellcheck source=scripts/find-adb.sh
 source "${SCRIPT_DIR}/find-adb.sh"
+# shellcheck source=scripts/guest-common.sh
+source "${SCRIPT_DIR}/guest-common.sh"
 
 EXPLICIT_USER=""
+EXPLICIT_GUEST_ID=""
 while [[ $# -gt 0 ]]; do
   case "$1" in
     --user)
@@ -61,8 +65,20 @@ while [[ $# -gt 0 ]]; do
       EXPLICIT_USER="${1#--user=}"
       shift
       ;;
+    --guest-id)
+      if [[ $# -lt 2 ]]; then
+        printf 'set-charge-limit: --guest-id needs a value\n' >&2
+        exit 2
+      fi
+      EXPLICIT_GUEST_ID="$2"
+      shift 2
+      ;;
+    --guest-id=*)
+      EXPLICIT_GUEST_ID="${1#--guest-id=}"
+      shift
+      ;;
     -h|--help)
-      printf 'usage: %s [--user <id>]   (default: user 0 AND the Guest profile if one exists)\n' "$0"
+      printf 'usage: %s [--user <id>] [--guest-id <n>]   (default: user 0 AND the Guest profile if one exists)\n' "$0"
       exit 0
       ;;
     *)
@@ -76,6 +92,17 @@ if [[ -n "${EXPLICIT_USER}" ]] && ! [[ "${EXPLICIT_USER}" =~ ^[0-9]+$ ]]; then
   printf 'set-charge-limit: --user must be a numeric user id, got "%s"\n' "${EXPLICIT_USER}" >&2
   exit 2
 fi
+if [[ -n "${EXPLICIT_GUEST_ID}" ]] && ! [[ "${EXPLICIT_GUEST_ID}" =~ ^[0-9]+$ ]]; then
+  printf 'set-charge-limit: --guest-id must be a numeric user id, got "%s"\n' "${EXPLICIT_GUEST_ID}" >&2
+  exit 2
+fi
+if [[ -n "${EXPLICIT_GUEST_ID}" ]]; then
+  if [[ -n "${GUEST_ID:-}" && "${GUEST_ID}" != "${EXPLICIT_GUEST_ID}" ]]; then
+    printf 'set-charge-limit: GUEST_ID=%s disagrees with --guest-id %s; refusing to guess\n' "${GUEST_ID}" "${EXPLICIT_GUEST_ID}" >&2
+    exit 2
+  fi
+  GUEST_ID="${EXPLICIT_GUEST_ID}"
+fi
 
 if ! ADB_BIN="$(find_adb)"; then
   printf 'set-charge-limit: adb not found (set ADB=/path/to/adb or install platform-tools)\n' >&2
@@ -83,26 +110,6 @@ if ! ADB_BIN="$(find_adb)"; then
 fi
 
 adb_shell() { "${ADB_BIN}" shell "$@"; }
-
-# find_guest_id is kept in sync with scripts/setup-guest.sh and
-# scripts/verify.sh: it reads `UserInfo{<id>:<name>:<flags> ...}` records from
-# cmd user list -v / dumpsys user / pm list users and treats a record as GUEST
-# when the literal token GUEST appears (flags/type, e.g. type=full.GUEST) or
-# the name is "Guest". Never hardcodes a guest id.
-find_guest_id() {
-  local listing="$1" line id name
-  while IFS= read -r line; do
-    [[ "${line}" == *"UserInfo{"* ]] || continue
-    id="$(printf '%s\n' "${line}" | sed -n 's/.*UserInfo{\([0-9][0-9]*\):.*/\1/p')"
-    [[ -n "${id}" ]] || continue
-    name="$(printf '%s\n' "${line}" | sed -n 's/.*UserInfo{[0-9][0-9]*:\([^:}]*\).*/\1/p')"
-    if [[ "${line}" == *GUEST* ]] || printf '%s' "${name}" | grep -qiE '^guest([[:space:]]|$)'; then
-      printf '%s\n' "${id}"
-      return 0
-    fi
-  done <<< "${listing}"
-  return 1
-}
 
 TARGET_USERS=()
 TARGET_LABELS=()
@@ -124,11 +131,23 @@ else
     exit 2
   fi
   if [[ -z "${GUEST_ID}" ]]; then
-    list_verbose="$(adb_shell cmd user list -v 2>/dev/null || true)"
-    list_dump="$(adb_shell dumpsys user 2>/dev/null || true)"
-    list_pm="$(adb_shell pm list users 2>/dev/null || true)"
-    combined="${list_verbose}"$'\n'"${list_dump}"$'\n'"${list_pm}"
-    GUEST_ID="$(find_guest_id "${combined}" || true)"
+    combined="$(read_user_listing)"
+    guest_ids="$(find_guest_ids "${combined}" || true)"
+    guest_count=0
+    if [[ -n "${guest_ids}" ]]; then
+      guest_count="$(printf '%s\n' "${guest_ids}" | awk 'NF > 0' | wc -l | tr -d ' ')"
+    fi
+    if [[ "${guest_count}" -gt 1 ]]; then
+      printf 'set-charge-limit: found %d GUEST-type users — ambiguous, refusing to guess which one is the server.\n' "${guest_count}" >&2
+      while IFS= read -r id; do
+        [[ -n "${id}" ]] && printf 'set-charge-limit:   user id=%s type=GUEST\n' "${id}" >&2
+      done <<< "${guest_ids}"
+      printf 'set-charge-limit: rerun with GUEST_ID=<n> or --guest-id <n> to select one explicitly (no users were modified).\n' >&2
+      exit 1
+    fi
+    if [[ "${guest_count}" -eq 1 ]]; then
+      GUEST_ID="${guest_ids}"
+    fi
   fi
   TARGET_USERS=(0)
   TARGET_LABELS=("owner")

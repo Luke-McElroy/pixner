@@ -46,6 +46,7 @@ import sys
 import time
 import urllib.error
 import urllib.request
+import xml.etree.ElementTree as ET
 from datetime import datetime
 from pathlib import Path
 
@@ -96,21 +97,72 @@ SSHD_EXPECTED = (
     ("authenticationmethods", "publickey"),
 )
 
-SETTINGS_MANUAL_STEPS = [
-    "Guest profile -> open Terminal -> tap the gear icon (Settings).",
-    "Memory size -> choose 4.0 GB (applies on the next VM start).",
-    "Keep awake -> choose 1 day (dialog offers Off/1min/.../1day + OK).",
-    "Security -> Port control -> add port 8022 (toggle ON); the page should list 8022.",
-    "Restart the VM when convenient: close Terminal and reopen it, wait for the droid@...:~$ prompt.",
-    "Never tap 'Remove guest'.",
-]
-CONSENT_MANUAL_STEPS = [
-    "On the phone switch to the Guest profile (Quick Settings user switcher) and open the Terminal app if it is not already showing.",
-    "Accept the first-run permission dialogs (tap Allow / While using the app).",
-    "Accept the image download consent (tap Install, ~607 MB). Keep the phone on Wi-Fi and do NOT force-stop Terminal while it downloads.",
-    "Wait until the Debian VM finishes booting and the Terminal shows a prompt like droid@...:~$.",
-    "Never tap 'Remove guest'.",
-]
+VM_RAM_MIN_MB = 3000
+PROFILES = ("guest", "owner")
+
+
+def profile_label(profile):
+    return "owner profile (user 0)" if profile == "owner" else "Guest profile"
+
+
+def profile_mode_for_state(state):
+    mode = (state or {}).get("profile_mode")
+    return mode if mode in PROFILES else "guest"
+
+
+def resolve_verify_profile(explicit, state):
+    if explicit in PROFILES:
+        return explicit
+    return profile_mode_for_state(state)
+
+
+def settings_manual_steps(profile="guest"):
+    first = (
+        "Owner profile -> open Terminal -> tap the gear icon (Settings)."
+        if profile == "owner"
+        else "Guest profile -> open Terminal -> tap the gear icon (Settings)."
+    )
+    return [
+        first,
+        "Memory size -> choose 4.0 GB (applies on the next VM start).",
+        "Keep awake -> choose 1 day (dialog offers Off/1min/.../1day + OK).",
+        "Security -> Port control -> add port 8022 (toggle ON); the page should save and show 8022.",
+        "Restart the VM when convenient: close Terminal and reopen it, wait for the droid@...:~$ prompt.",
+        "Never tap 'Remove guest'.",
+    ]
+
+
+def consent_manual_steps(profile="guest"):
+    if profile == "owner":
+        first = "On the phone unlock the owner profile (user 0) and open the Terminal app if it is not already showing."
+    else:
+        first = "On the phone switch to the Guest profile (Quick Settings user switcher) and open the Terminal app if it is not already showing."
+    return [
+        first,
+        "Accept the first-run permission dialogs (tap Allow / While using the app).",
+        "Accept the image download consent (tap Install, ~607 MB). Keep the phone on Wi-Fi and do NOT force-stop Terminal while it downloads.",
+        "Wait until the Debian VM finishes booting and the Terminal shows a prompt like droid@...:~$.",
+        "Never tap 'Remove guest'.",
+    ]
+
+
+def profile_switch_steps(profile="guest"):
+    if profile == "owner":
+        return [
+            "On the phone: unlock the phone (owner profile, user 0).",
+            "Open the Terminal app in the owner profile and wait for the droid@...:~$ prompt.",
+        ]
+    return [
+        "On the phone: unlock the OWNER profile first (the Guest will not run until you do).",
+        "Switch to the Guest profile (Quick Settings user tile).",
+        "Open Terminal and wait for the droid@...:~$ prompt.",
+    ]
+
+
+def foreground_manual_steps(profile, rerun):
+    steps = profile_switch_steps(profile)
+    steps.append("Then rerun: " + rerun)
+    return steps
 
 
 class PixelError(Exception):
@@ -502,6 +554,21 @@ def current_user(adb):
     return int(out) if re.fullmatch(r"\d+", out) else None
 
 
+def require_foreground_user(adb, target_user):
+    """Gate any adb-forward / SSH / scp use on the target profile being foreground.
+
+    Returns (ok, detail). Never touches SSH; it only runs `am get-current-user`.
+    """
+    if target_user is None:
+        return False, "target user is unresolved"
+    cur = current_user(adb)
+    if cur is None:
+        return False, "could not read the foreground user (am get-current-user)"
+    if int(cur) == int(target_user):
+        return True, "foreground user %s matches target user %s" % (cur, target_user)
+    return False, "foreground user is %s but the target profile is user %s" % (cur, target_user)
+
+
 def terminal_present(adb, users):
     """Aggregate `pm list packages` across the device and every known user."""
     proc = adb.shell("pm", "list", "packages", timeout=30)
@@ -764,13 +831,222 @@ def _tap_contains(adb_path, user, needle, index=None, expect=None, retries=0):
     return stdout.strip()
 
 
-def _port_listed(adb_path, user, port):
-    nodes, _rc = ui_find(adb_path, user, contains=str(port))
-    return any(str(port) in _ui_text(n) for n in nodes)
+_UI_BOUNDS_RE = re.compile(r"\[(-?\d+),(-?\d+)\]\[(-?\d+),(-?\d+)\]")
+_PORT_ENTRY_RID_RE = re.compile(
+    r"(saved|allowed)[_-]?port|port[_-]?(entry|item|row|list|saved|\d+)|port[_-]?control[_-]?(entry|item|row)",
+    re.I,
+)
+_PORT_EXCLUDE_RID_RE = re.compile(r"(port[_-]?edit|add[_-]?port|port[_-]?input|port[_-]?control)", re.I)
+_MEMORY_VALUE_RE = re.compile(r"^4(?:\.0+)?\s*GB$", re.I)
+_KEEP_AWAKE_RE = re.compile(r"^1\s*day$", re.I)
+
+
+def ui_dump_xml(adb_path, user=None):
+    """Return the raw uiautomator hierarchy XML (read-only; no navigation)."""
+    proc = uitap_run(adb_path, user, "dump", timeout=90)
+    xml_text = proc.stdout or ""
+    if proc.returncode != 0 or "<hierarchy" not in xml_text:
+        detail = ((proc.stderr or proc.stdout or "").strip().splitlines() or ["exit %s" % proc.returncode])[-1]
+        raise UiStepError("uiautomator dump failed: %s" % detail[:160])
+    return xml_text
+
+
+def _rid(elem):
+    return (elem.attrib.get("resource-id") or "").strip()
+
+
+def _rid_matches(elem, suffix):
+    rid = _rid(elem)
+    return rid == suffix or rid.endswith(":id/" + suffix) or rid.endswith("/" + suffix)
+
+
+def _is_dialog_elem(elem):
+    rid = _rid(elem)
+    cls = (elem.attrib.get("class") or "").lower()
+    if rid in ("android:id/parentPanel", "android:id/alertTitle") or rid.endswith(":id/alertTitle"):
+        return True
+    return "dialog" in cls
+
+
+def _ui_tree_maps(root):
+    """Return (dialog_ids, parents) keyed by id(elem), for one parsed dump."""
+    parents = {}
+    dialog_ids = set()
+    stack = [(root, None, False)]
+    while stack:
+        elem, parent, under_dialog = stack.pop()
+        if parent is not None:
+            parents[id(elem)] = parent
+        is_dialog = under_dialog or _is_dialog_elem(elem)
+        if is_dialog and elem is not root:
+            dialog_ids.add(id(elem))
+        for child in list(elem):
+            stack.append((child, elem, is_dialog))
+    return dialog_ids, parents
+
+
+def _node_text(elem):
+    return ((elem.attrib.get("text") or "") + " " + (elem.attrib.get("content-desc") or "")).strip()
+
+
+def _dialog_present(root):
+    for elem in root.iter():
+        if elem is root:
+            continue
+        if _is_dialog_elem(elem):
+            return True
+    return False
+
+
+def _row_summary(root, dialog_ids, row_id, label):
+    for elem in root.iter():
+        if id(elem) in dialog_ids or not _rid_matches(elem, row_id):
+            continue
+        for child in elem.iter():
+            if child is elem:
+                continue
+            if _rid_matches(child, "text1") or _rid(child).endswith(":id/text1"):
+                text = (child.attrib.get("text") or "").strip()
+                if text:
+                    return text
+        for child in elem.iter():
+            if child is elem:
+                continue
+            text = (child.attrib.get("text") or "").strip()
+            if text and text != label:
+                return text
+    return None
+
+
+def _toggle_failed(container):
+    """True if a saved-port entry exposes a toggle/checked state that is not ON."""
+    for node in container.iter():
+        rid = _rid(node)
+        cls = (node.attrib.get("class") or "").lower()
+        checkable = (node.attrib.get("checkable") or "").lower() == "true"
+        looks_toggle = (
+            checkable
+            or "switch" in cls
+            or "toggle" in cls
+            or "checkbox" in cls
+            or re.search(r"(toggle|switch)", rid, re.I) is not None
+        )
+        if not looks_toggle:
+            continue
+        checked = node.attrib.get("checked")
+        if checked is not None and checked.strip().lower() != "true":
+            return True
+    return False
+
+
+def _port_saved_with_parents(root, dialog_ids, parents, port):
+    token = re.compile(r"(?<!\d)%d(?!\d)" % int(port))
+    for elem in root.iter():
+        if id(elem) in dialog_ids:
+            continue
+        if not token.search(_node_text(elem)):
+            continue
+        if _PORT_EXCLUDE_RID_RE.search(_rid(elem)):
+            continue
+        if "edittext" in (elem.attrib.get("class") or "").lower():
+            continue
+        container = None
+        node = elem
+        while node is not None:
+            rid = _rid(node)
+            if _PORT_ENTRY_RID_RE.search(rid):
+                container = node
+                break
+            if _PORT_EXCLUDE_RID_RE.search(rid):
+                break
+            node = parents.get(id(node))
+        if container is not None and not _toggle_failed(container):
+            return True
+    return False
+
+
+def settings_state_from_xml(xml_text, port=SSH_PORT):
+    """Parse SAVED Terminal settings from a uiautomator dump.
+
+    Values are proven by row resource-ID + summary child text, with dialog
+    windows excluded; an open dialog makes the state unproven.
+    """
+    try:
+        root = ET.fromstring(xml_text)
+    except ET.ParseError as exc:
+        raise UiStepError("could not parse the UI dump XML: %s" % exc)
+    dialog_ids, parents = _ui_tree_maps(root)
+    return {
+        "dialog_present": _dialog_present(root),
+        "memory": _row_summary(root, dialog_ids, "row_memory", "Memory size"),
+        "keep_awake": _row_summary(root, dialog_ids, "row_keep_awake", "Keep awake"),
+        "port_saved": _port_saved_with_parents(root, dialog_ids, parents, port),
+    }
+
+
+def settings_state_ok(state):
+    if not state:
+        return False, "settings UI not readable"
+    if state.get("dialog_present"):
+        return False, "a dialog is open; saved settings are not proven"
+    memory = state.get("memory")
+    awake = state.get("keep_awake")
+    port_saved = bool(state.get("port_saved"))
+    memory_ok = bool(memory and _MEMORY_VALUE_RE.match(memory.strip()))
+    awake_ok = bool(awake and _KEEP_AWAKE_RE.match(awake.strip()))
+    if memory_ok and awake_ok and port_saved:
+        return True, "UI shows Memory size 4.0 GB, Keep awake 1 day, saved Port control 8022"
+    return False, "settings not confirmed via UI (memory_4gb=%s keep_awake_1day=%s saved_port_8022=%s dialog=%s)" % (
+        memory_ok, awake_ok, port_saved, bool(state.get("dialog_present")))
+
+
+def _read_settings_state(adb_path, user):
+    return settings_state_from_xml(ui_dump_xml(adb_path, user), SSH_PORT)
+
+
+def _dialog_confirm_button(root, dialog_ids):
+    preferred = ("OK", "Save", "Done", "Add")
+    best = None
+    for elem in root.iter():
+        if id(elem) not in dialog_ids:
+            continue
+        text = (elem.attrib.get("text") or "").strip()
+        rid = _rid(elem)
+        if text in preferred or rid.endswith(":id/button1"):
+            bounds = elem.attrib.get("bounds") or ""
+            match = _UI_BOUNDS_RE.search(bounds)
+            if match:
+                best = tuple(int(v) for v in match.groups())
+    return best
+
+
+def _dismiss_dialogs(adb_path, user, max_rounds=3):
+    """Tap OK/Save/Done on open dialogs (topmost first). Returns True if clear."""
+    for _round in range(max_rounds):
+        try:
+            xml_text = ui_dump_xml(adb_path, user)
+            root = ET.fromstring(xml_text)
+        except (UiStepError, ET.ParseError):
+            return False
+        if not _dialog_present(root):
+            return True
+        dialog_ids, _parents = _ui_tree_maps(root)
+        bounds = _dialog_confirm_button(root, dialog_ids)
+        if not bounds:
+            return False
+        x1, y1, x2, y2 = bounds
+        proc = run_cmd([adb_path, "shell", "input", "tap", str((x1 + x2) // 2), str((y1 + y2) // 2)], timeout=15)
+        if proc.returncode != 0:
+            return False
+        time.sleep(1.0)
+    try:
+        return not _dialog_present(ET.fromstring(ui_dump_xml(adb_path, user)))
+    except (UiStepError, ET.ParseError):
+        return False
 
 
 def _open_terminal_settings(adb_path, user):
-    nodes, _rc = ui_find(adb_path, user, contains="Memory size")
+    nodes, _rc = ui_find(adb_path, user, resource_id="row_memory")
     if nodes:
         return
     nodes, _rc = ui_find(adb_path, user, contains="Settings")
@@ -779,9 +1055,9 @@ def _open_terminal_settings(adb_path, user):
     index = _pick_unique_index(nodes, "Settings")
     _tap_contains(adb_path, user, "Settings", index=index)
     time.sleep(1.0)
-    nodes, _rc = ui_find(adb_path, user, contains="Memory size")
+    nodes, _rc = ui_find(adb_path, user, resource_id="row_memory")
     if not nodes:
-        raise UiStepError("settings page did not open (no 'Memory size' row)")
+        raise UiStepError("settings page did not open (no row_memory row)")
 
 
 def _pick_memory_option(adb_path, user):
@@ -810,10 +1086,14 @@ def _pick_memory_option(adb_path, user):
 
 def _set_memory(adb_path, user):
     for _attempt in range(3):
-        visible, _rc = ui_find(adb_path, user, contains="4.0 GB")
-        if visible and not any("Memory size" in (n.get("text") or "") for n in visible):
-            return "4.0 GB"
-        row, _rc = ui_find(adb_path, user, contains="Memory size")
+        state = _read_settings_state(adb_path, user)
+        if not state["dialog_present"] and _MEMORY_VALUE_RE.match((state.get("memory") or "").strip()):
+            return state["memory"]
+        if state["dialog_present"]:
+            _dismiss_dialogs(adb_path, user)
+        row, _rc = ui_find(adb_path, user, resource_id="row_memory")
+        if not row:
+            row, _rc = ui_find(adb_path, user, contains="Memory size")
         if not row:
             raise UiStepError("'Memory size' row not found")
         _tap_contains(adb_path, user, "Memory size", index=_pick_unique_index(row, "Memory size"))
@@ -821,56 +1101,43 @@ def _set_memory(adb_path, user):
         label, opt_index = _pick_memory_option(adb_path, user)
         _tap_contains(adb_path, user, label, index=opt_index)
         time.sleep(1.0)
-        for confirm in ("OK", "Save", "Done"):
-            cnodes, _rc = ui_find(adb_path, user, contains=confirm)
-            if len(cnodes) == 1:
-                try:
-                    _tap_contains(adb_path, user, confirm, index=0)
-                except UiStepError:
-                    pass
-                time.sleep(1.0)
-                break
-        after, _rc = ui_find(adb_path, user, contains="4.0 GB")
-        if after:
-            return label
-    raise UiStepError("memory size still not showing 4.0 GB after 3 attempts")
+        _dismiss_dialogs(adb_path, user)
+        state = _read_settings_state(adb_path, user)
+        if not state["dialog_present"] and _MEMORY_VALUE_RE.match((state.get("memory") or "").strip()):
+            return state["memory"]
+    raise UiStepError("saved Memory size row does not show 4.0 GB after 3 attempts")
 
 
 def _set_keep_awake(adb_path, user):
-    for label in ("1 day", "1day"):
+    for _attempt in range(2):
+        state = _read_settings_state(adb_path, user)
+        if not state["dialog_present"] and _KEEP_AWAKE_RE.match((state.get("keep_awake") or "").strip()):
+            return state["keep_awake"]
+        if state["dialog_present"]:
+            _dismiss_dialogs(adb_path, user)
+        row, _rc = ui_find(adb_path, user, resource_id="row_keep_awake")
+        if not row:
+            row, _rc = ui_find(adb_path, user, contains="Keep awake")
+        if not row:
+            raise UiStepError("'Keep awake' row not found")
+        _tap_contains(adb_path, user, "Keep awake", index=_pick_unique_index(row, "Keep awake"))
+        time.sleep(1.0)
+        label = None
+        for cand in ("1 day", "1day"):
+            nodes, _rc = ui_find(adb_path, user, contains=cand)
+            if nodes:
+                label = cand
+                break
+        if label is None:
+            raise UiStepError("no '1 day' option in the Keep awake dialog")
         nodes, _rc = ui_find(adb_path, user, contains=label)
-        if nodes:
-            return label
-    row, _rc = ui_find(adb_path, user, contains="Keep awake")
-    if not row:
-        raise UiStepError("'Keep awake' row not found")
-    _tap_contains(adb_path, user, "Keep awake", index=_pick_unique_index(row, "Keep awake"))
-    time.sleep(1.0)
-    label = None
-    for cand in ("1 day", "1day"):
-        nodes, _rc = ui_find(adb_path, user, contains=cand)
-        if nodes:
-            label = cand
-            break
-    if label is None:
-        raise UiStepError("no '1 day' option in the Keep awake dialog")
-    nodes, _rc = ui_find(adb_path, user, contains=label)
-    _tap_contains(adb_path, user, label, index=_pick_unique_index(nodes, label))
-    time.sleep(1.0)
-    for confirm in ("OK", "Save"):
-        cnodes, _rc = ui_find(adb_path, user, contains=confirm)
-        if len(cnodes) == 1:
-            try:
-                _tap_contains(adb_path, user, confirm, index=0)
-            except UiStepError:
-                pass
-            time.sleep(1.0)
-            break
-    for check in ("1 day", "1day"):
-        nodes, _rc = ui_find(adb_path, user, contains=check)
-        if nodes:
-            return check
-    raise UiStepError("Keep awake did not show '1 day' after selection")
+        _tap_contains(adb_path, user, label, index=_pick_unique_index(nodes, label))
+        time.sleep(1.0)
+        _dismiss_dialogs(adb_path, user)
+        state = _read_settings_state(adb_path, user)
+        if not state["dialog_present"] and _KEEP_AWAKE_RE.match((state.get("keep_awake") or "").strip()):
+            return state["keep_awake"]
+    raise UiStepError("saved Keep awake row does not show '1 day' after selection")
 
 
 def _ensure_port(adb_path, user, port):
@@ -887,11 +1154,24 @@ def _ensure_port(adb_path, user, port):
         time.sleep(1.0)
     else:
         raise UiStepError("'Port control' entry not found")
-    if not _port_listed(adb_path, user, port):
-        row, _rc = ui_find(adb_path, user, contains="Port control")
-        _tap_contains(adb_path, user, "Port control", index=_pick_unique_index(row, "Port control"))
-        time.sleep(1.0)
-    if _port_listed(adb_path, user, port):
+    state = _read_settings_state(adb_path, user)
+    if state["dialog_present"]:
+        _dismiss_dialogs(adb_path, user)
+        state = _read_settings_state(adb_path, user)
+    if not state["dialog_present"] and state.get("port_saved"):
+        return True
+    row, _rc = ui_find(adb_path, user, contains="Port control")
+    if row:
+        try:
+            _tap_contains(adb_path, user, "Port control", index=_pick_unique_index(row, "Port control"))
+            time.sleep(1.0)
+        except UiStepError:
+            pass
+    state = _read_settings_state(adb_path, user)
+    if state["dialog_present"]:
+        _dismiss_dialogs(adb_path, user)
+        state = _read_settings_state(adb_path, user)
+    if not state["dialog_present"] and state.get("port_saved"):
         return True
     add = None
     for label in ("Add port", "Add a port", "Add"):
@@ -924,8 +1204,10 @@ def _ensure_port(adb_path, user, port):
         raise UiStepError("could not find the port dialog confirm button")
     _tap_contains(adb_path, user, confirm[0], index=confirm[1])
     time.sleep(1.0)
-    if not _port_listed(adb_path, user, port):
-        raise UiStepError("port %s not listed after adding it" % port_s)
+    _dismiss_dialogs(adb_path, user)
+    state = _read_settings_state(adb_path, user)
+    if state["dialog_present"] or not state.get("port_saved"):
+        raise UiStepError("saved Port control entry for %s not proven (resource-id row, toggle ON, no dialog)" % port_s)
     return True
 
 
@@ -1021,14 +1303,23 @@ class Ctx:
         return None
 
     def rerun_command(self):
-        cmd = "python3 scripts/pixner.py setup --profile " + self.profile
-        if self.profile == "guest" and self.state.get("guest_id") is not None:
-            cmd += " --guest-id %d" % int(self.state["guest_id"])
-        if self.skip_ui:
-            cmd += " --skip-ui"
-        if self.skip_docker:
-            cmd += " --skip-docker"
-        return cmd
+        return rerun_command_for(self.state, skip_ui=self.skip_ui, skip_docker=self.skip_docker)
+
+
+def rerun_command_for(state, skip_ui=False, skip_docker=False):
+    profile = profile_mode_for_state(state)
+    cmd = "python3 scripts/pixner.py setup --profile " + profile
+    gid = (state or {}).get("guest_id")
+    if profile == "guest" and gid is not None:
+        try:
+            cmd += " --guest-id %d" % int(gid)
+        except (TypeError, ValueError):
+            pass
+    if skip_ui:
+        cmd += " --skip-ui"
+    if skip_docker:
+        cmd += " --skip-docker"
+    return cmd
 
 
 def mark(ctx, name, status, detail=""):
@@ -1067,10 +1358,18 @@ def preflight_check(ctx):
     return True, "owner profile active, one device ready"
 
 
+UI_SCREEN_PHASES = ("terminal-first-launch", "terminal-settings")
+
+
 def _pending_mutations(ctx):
+    """Mutations that genuinely require the owner profile.
+
+    UI-screen phases are excluded: a check that merely cannot see the Terminal
+    screen right now must not demand an owner-profile switch.
+    """
     pending = []
     for name in MUTATION_PHASES:
-        if ctx.skip_ui and name in ("terminal-first-launch", "terminal-settings"):
+        if name in UI_SCREEN_PHASES:
             continue
         try:
             ok, _detail = PHASE_SPECS[name]["check"](ctx)
@@ -1208,7 +1507,12 @@ def run_profile_resolve(ctx):
     env = os.environ.copy()
     if ctx.adb:
         env["ADB"] = ctx.adb.path
-    proc = run_cmd(["bash", str(SCRIPTS / "setup-guest.sh")], timeout=180, env=env, cwd=str(REPO_ROOT))
+    setup_argv = ["bash", str(SCRIPTS / "setup-guest.sh")]
+    if override is not None:
+        # A validated explicit override selects one Guest without re-running
+        # ambiguous discovery in the shell helper.
+        setup_argv += ["--guest-id", str(override)]
+    proc = run_cmd(setup_argv, timeout=180, env=env, cwd=str(REPO_ROOT))
     combined = (proc.stdout or "") + "\n" + (proc.stderr or "")
     log("setup-guest.sh (tail):\n" + "\n".join(combined.strip().splitlines()[-10:]))
 
@@ -1339,8 +1643,9 @@ def run_terminal_launch(ctx):
     if start.returncode != 0 or re.search(r"^error|exception", out, re.M | re.I):
         raise PixelError("am start failed for %s: %s" % (component, out[:300] or "exit %s" % start.returncode))
 
+    steps = consent_manual_steps(ctx.profile)
     if ctx.skip_ui:
-        return ("manual", "first launch needs the owner (--skip-ui)", CONSENT_MANUAL_STEPS)
+        return ("manual", "first launch needs the owner (--skip-ui)", steps)
 
     deadline = time.time() + ctx.ui_timeout
     dump_failures = 0
@@ -1350,7 +1655,7 @@ def run_terminal_launch(ctx):
             return ("done", "terminal prompt 'droid@' visible")
         needle, index, ambiguous = _find_consent_tap(ctx.adb.path, target)
         if ambiguous:
-            return ("manual", "consent dialog is ambiguous (several matching buttons); not guessing", CONSENT_MANUAL_STEPS)
+            return ("manual", "consent dialog is ambiguous (several matching buttons); not guessing", steps)
         if needle is not None:
             dump_failures = 0
             try:
@@ -1358,7 +1663,7 @@ def run_terminal_launch(ctx):
                 log("first-launch: tapped consent button containing %r" % needle)
             except UiStepError as exc:
                 log("first-launch: %s" % exc)
-                return ("manual", "automatic consent tap failed (%s)" % exc, CONSENT_MANUAL_STEPS)
+                return ("manual", "automatic consent tap failed (%s)" % exc, steps)
             time.sleep(1.0)
             continue
         # Distinguish "no consent yet" from "uiautomator cannot dump at all".
@@ -1366,7 +1671,7 @@ def run_terminal_launch(ctx):
         if probe.returncode != 0 or "<hierarchy" not in (probe.stdout or ""):
             dump_failures += 1
             if dump_failures >= 2:
-                return ("manual", "UI unavailable: uiautomator dump failed (is the screen locked / Terminal not visible?)", CONSENT_MANUAL_STEPS)
+                return ("manual", "UI unavailable: uiautomator dump failed (is the screen locked / Terminal not visible?)", steps)
         else:
             dump_failures = 0
         time.sleep(2.0)
@@ -1377,7 +1682,7 @@ def run_terminal_launch(ctx):
     return (
         "manual",
         "first-launch UI did not finish within %ds (this timeout only covers consent appearance, not the ~607 MB download)" % int(ctx.ui_timeout),
-        CONSENT_MANUAL_STEPS,
+        steps,
     )
 
 
@@ -1385,30 +1690,33 @@ def run_terminal_launch(ctx):
 # phase: terminal-settings (best-effort UI automation)
 # ---------------------------------------------------------------------------
 def check_terminal_settings(ctx):
+    """READ-ONLY: dump once and prove SAVED values; no navigation or taps."""
     target = ctx.target_user()
     if target is None:
         return False, "target user unresolved"
-    mem, _rc = ui_find(ctx.adb.path, target, contains="4.0 GB")
-    keep, _rc = ui_find(ctx.adb.path, target, contains="1 day")
-    if not keep:
-        keep, _rc = ui_find(ctx.adb.path, target, contains="1day")
-    port_ok = _port_listed(ctx.adb.path, target, SSH_PORT)
-    if mem and keep and port_ok:
-        return True, "UI shows Memory size 4.0 GB, Keep awake 1 day, Port control 8022"
-    return False, "settings not confirmed via UI (4.0GB=%s keep_awake=%s port8022=%s)" % (bool(mem), bool(keep), port_ok)
+    try:
+        state = _read_settings_state(ctx.adb.path, target)
+    except (UiStepError, PixelError) as exc:
+        return False, "settings UI not readable: %s" % exc
+    ok, detail = settings_state_ok(state)
+    if ok:
+        return True, detail
+    return False, detail
 
 
 def run_terminal_settings(ctx):
     target = ctx.target_user()
     if target is None:
         raise PixelError("target user unresolved")
+    steps = settings_manual_steps(ctx.profile)
     if ctx.skip_ui:
-        return ("manual", "Terminal app settings are UI-only (--skip-ui)", list(SETTINGS_MANUAL_STEPS))
+        return ("manual", "Terminal app settings are UI-only (--skip-ui)", list(steps))
     adb_path = ctx.adb.path
     done = []
     step = 0
     try:
         _open_terminal_settings(adb_path, target)
+        _dismiss_dialogs(adb_path, target)
         done.append("settings opened")
         step = 1
         memory = _set_memory(adb_path, target)
@@ -1418,10 +1726,19 @@ def run_terminal_settings(ctx):
         done.append("keep_awake=%s" % awake)
         step = 3
         _ensure_port(adb_path, target, SSH_PORT)
-        done.append("port %d listed" % SSH_PORT)
+        done.append("port %d saved" % SSH_PORT)
         step = 4
+        # Idempotent navigate-to-page-and-verify before reporting done.
+        _open_terminal_settings(adb_path, target)
+        _dismiss_dialogs(adb_path, target)
+        state = _read_settings_state(adb_path, target)
+        ok, detail = settings_state_ok(state)
+        if not ok:
+            step = 1
+            raise UiStepError("saved settings not verified: %s" % detail)
+        done.append("saved values verified")
     except (UiStepError, PixelError) as exc:
-        remaining = list(SETTINGS_MANUAL_STEPS[step:])
+        remaining = list(steps[step:])
         detail = "UI automation stopped at step %d (%s); completed: %s" % (step + 1, exc, ", ".join(done) or "nothing")
         log("terminal-settings: " + detail)
         return ("manual", detail, remaining)
@@ -1485,10 +1802,45 @@ def _ensure_keyonly(ctx, key):
         raise PixelError("sshd -T is not key-only after hardening (missing: %s)" % ", ".join(missing))
 
 
+def parse_free_m_total(text):
+    """Return the Mem: total in MB from `free -m` output, or None."""
+    for line in (text or "").splitlines():
+        stripped = line.strip()
+        if stripped.startswith("Mem:"):
+            parts = stripped.split()
+            if len(parts) >= 2 and re.fullmatch(r"\d+", parts[1]):
+                return int(parts[1])
+    return None
+
+
+def vm_ram_ok(key, timeout=20):
+    """Ask the VM for `free -m` and require >= VM_RAM_MIN_MB total."""
+    proc = ssh_exec(key, "free -m", timeout=timeout)
+    total = parse_free_m_total(proc.stdout or "")
+    if total is None:
+        return False, "could not read VM RAM from 'free -m' (exit %s)" % proc.returncode
+    if total >= VM_RAM_MIN_MB:
+        return True, "VM RAM total %d MB (>= %d MB required)" % (total, VM_RAM_MIN_MB)
+    return False, "VM RAM total %d MB is below %d MB" % (total, VM_RAM_MIN_MB)
+
+
+def ram_manual_steps(ctx):
+    return [
+        "On the phone: open the Terminal app.",
+        "Tap the gear icon (Settings).",
+        "Set Memory size to 4.0 GB if it is not already set.",
+        "Fully restart the Terminal app / VM: close or swipe Terminal away, reopen it, wait for the droid@...:~$ prompt.",
+        "Then rerun: " + ctx.rerun_command(),
+    ]
+
+
 def check_vm_bootstrap(ctx):
     key = resolve_key_path()
     if not os.path.isfile(key):
         return False, "ssh key missing (%s)" % key
+    fg_ok, fg_detail = require_foreground_user(ctx.adb, ctx.target_user())
+    if not fg_ok:
+        return False, fg_detail
     if not forward_present(ctx.adb, SSH_PORT):
         return False, "no adb forward tcp:%d" % SSH_PORT
     ok, detail = ssh_probe(key)
@@ -1500,14 +1852,23 @@ def check_vm_bootstrap(ctx):
     missing = sshd_missing(cfg)
     if missing:
         return False, "ssh works but sshd is not key-only (need %s)" % ", ".join(missing)
-    return True, "ssh login ok; sshd -T passwordauthentication no"
+    ram_ok, ram_detail = vm_ram_ok(key)
+    if not ram_ok:
+        return False, "ssh works but %s" % ram_detail
+    return True, "ssh login ok; sshd -T passwordauthentication no; " + ram_detail
 
 
-def _typed_manual_lines(key):
+def _typed_manual_lines(key, profile="guest", rerun=None):
     try:
         pubtext = Path(key + ".pub").read_text(encoding="utf-8").strip()
     except OSError:
         pubtext = "<PUBKEY>"
+    rerun_line = rerun or ("python3 scripts/pixner.py setup --profile " + profile)
+    tail_step = (
+        "Do not clear Terminal app data or uninstall Terminal: the VM disk lives in the owner profile."
+        if profile == "owner"
+        else "Never tap 'Remove guest'."
+    )
     return [
         "In the Terminal (droid@...:~$ prompt) type these lines one at a time, waiting for the prompt after each:",
         "mkdir -p ~/.ssh && echo %s > ~/.ssh/authorized_keys && chmod 600 ~/.ssh/authorized_keys" % pubtext,
@@ -1517,8 +1878,8 @@ def _typed_manual_lines(key):
         "echo Port 8022 | sudo tee /etc/ssh/sshd_config.d/8022.conf",
         "sudo sshd -t",
         "sudo systemctl restart ssh.service",
-        "Then rerun: python3 scripts/pixner.py setup --profile guest (it continues over SSH).",
-        "Never tap 'Remove guest'.",
+        "Then rerun: %s (it continues over SSH)." % rerun_line,
+        tail_step,
     ]
 
 
@@ -1526,7 +1887,7 @@ def _typed_bootstrap(ctx, key, target):
     """Type the key + sshd setup into the Terminal. Returns remaining manual
     steps (list) on failure, or None once SSH works."""
     user = target if target is not None else 0
-    manual = _typed_manual_lines(key)
+    manual = _typed_manual_lines(key, profile=ctx.profile, rerun=ctx.rerun_command())
     pub_path = Path(key + ".pub")
     if not pub_path.is_file():
         raise PixelError("public key file %s missing" % pub_path)
@@ -1582,6 +1943,10 @@ def run_vm_bootstrap(ctx):
     key = resolve_key_path()
     if not os.path.isfile(key):
         raise PixelError("ssh key missing; ssh-key phase must run first")
+    target = ctx.target_user()
+    fg_ok, fg_detail = require_foreground_user(ctx.adb, target)
+    if not fg_ok:
+        return ("manual", fg_detail, foreground_manual_steps(ctx.profile, ctx.rerun_command()))
     if not ctx.adb.ensure_forward(SSH_PORT):
         raise PixelError("could not create adb forward tcp:%d (try: adb forward --remove tcp:%d)" % (SSH_PORT, SSH_PORT))
     ok, detail = ssh_probe(key)
@@ -1589,10 +1954,14 @@ def run_vm_bootstrap(ctx):
         log("vm-bootstrap: SSH already reachable (%s); provisioning over SSH" % detail)
     else:
         log("vm-bootstrap: SSH not reachable (%s); trying the typed-Terminal path" % detail)
-        remaining = _typed_bootstrap(ctx, key, ctx.target_user())
+        remaining = _typed_bootstrap(ctx, key, target)
         if remaining is not None:
             return ("manual", "key/sshd bootstrap in the Terminal is not finished yet", remaining)
         log("vm-bootstrap: SSH became reachable; finishing over SSH")
+    ram_ok, ram_detail = vm_ram_ok(key)
+    if not ram_ok:
+        log("vm-bootstrap: " + ram_detail + "; Docker is blocked until the VM RAM is raised")
+        return ("manual", ram_detail + " — raise Terminal Memory size to 4.0 GB and restart the VM", ram_manual_steps(ctx))
     _bootstrap_remote(ctx, key)
     _ensure_keyonly(ctx, key)
     ok2, detail2 = check_vm_bootstrap(ctx)
@@ -1606,6 +1975,9 @@ def run_vm_bootstrap(ctx):
 # ---------------------------------------------------------------------------
 def check_docker(ctx):
     key = resolve_key_path()
+    fg_ok, fg_detail = require_foreground_user(ctx.adb, ctx.target_user())
+    if not fg_ok:
+        return False, fg_detail
     if not os.path.isfile(key) or not forward_present(ctx.adb, SSH_PORT):
         return False, "ssh not ready"
     ok, detail = ssh_probe(key, timeout=10)
@@ -1624,6 +1996,10 @@ def check_docker(ctx):
 
 def run_docker(ctx):
     key = resolve_key_path()
+    target = ctx.target_user()
+    fg_ok, fg_detail = require_foreground_user(ctx.adb, target)
+    if not fg_ok:
+        return ("manual", fg_detail, foreground_manual_steps(ctx.profile, ctx.rerun_command()))
     if not ctx.adb.ensure_forward(SSH_PORT):
         raise PixelError("could not create adb forward tcp:%d" % SSH_PORT)
     ok, detail = ssh_probe(key)
@@ -1775,15 +2151,21 @@ def run_charge_limit(ctx):
 # ---------------------------------------------------------------------------
 def run_verify(ctx):
     key = resolve_key_path()
+    target = ctx.target_user()
+    if target is None:
+        raise PixelError("target user unresolved")
+    fg_ok, fg_detail = require_foreground_user(ctx.adb, target)
+    if not fg_ok:
+        return ("manual", fg_detail, foreground_manual_steps(ctx.profile, ctx.rerun_command()))
     env = os.environ.copy()
     env["SSH_KEY"] = key
     env["SSH_PORT"] = str(SSH_PORT)
+    env["PIXNER_PROFILE"] = ctx.profile
+    env["PIXNER_TARGET_USER"] = str(target)
     if ctx.adb:
         env["ADB"] = ctx.adb.path
     if ctx.profile == "guest":
-        gid = ctx.target_user()
-        if gid is not None:
-            env["GUEST_ID"] = str(gid)
+        env["GUEST_ID"] = str(target)
     else:
         env.pop("GUEST_ID", None)
     proc = run_cmd(["bash", str(SCRIPTS / "verify.sh")], timeout=420, env=env, cwd=str(REPO_ROOT))
@@ -2043,21 +2425,30 @@ def cmd_verify(args):
             env["ADB"] = find_adb()
         except PixelError:
             pass
+        state = None
+        try:
+            state = load_state()
+        except PixelError:
+            state = None
+        profile = resolve_verify_profile(getattr(args, "profile", None), state)
         gid = args.guest_id
         if gid is None:
             env_gid = (os.environ.get("GUEST_ID") or "").strip()
             if env_gid.isdigit():
                 gid = int(env_gid)
-        if gid is None:
-            try:
-                gid = load_state().get("guest_id")
-            except PixelError:
-                gid = None
-        if args.profile == "guest" and gid is not None:
-            env["GUEST_ID"] = str(gid)
-        elif args.profile == "owner":
+        if gid is None and state is not None:
+            gid = state.get("guest_id")
+        env["PIXNER_PROFILE"] = profile
+        if profile == "owner":
             env.pop("GUEST_ID", None)
-        log("pixner verify profile=%s log=%s" % (args.profile, log_path))
+            env["PIXNER_TARGET_USER"] = "0"
+        else:
+            if gid is not None:
+                env["GUEST_ID"] = str(gid)
+                env["PIXNER_TARGET_USER"] = str(gid)
+            else:
+                env.pop("PIXNER_TARGET_USER", None)
+        log("pixner verify profile=%s log=%s" % (profile, log_path))
         proc = run_cmd(["bash", str(SCRIPTS / "verify.sh")], timeout=420, env=env, cwd=str(REPO_ROOT))
         out = ((proc.stdout or "") + ("\n" + proc.stderr if proc.stderr else "")).rstrip()
         log("verify.sh output:\n" + out)
@@ -2069,9 +2460,71 @@ def cmd_verify(args):
         log.close()
 
 
+def _phase_satisfied(rec):
+    status = (rec or {}).get("status")
+    if status == "done":
+        return True
+    if status == "skipped":
+        return not str((rec or {}).get("detail") or "").startswith("blocked by")
+    return False
+
+
+def status_next_step(state, state_error=None):
+    """Pure next-step lines for `status`; first matching variant wins."""
+    phases = (state or {}).get("phases") or {}
+    if state is None or not phases:
+        lines = [
+            "next step: no pixner setup run is recorded on this computer, so there is nothing to resume.",
+            "           If the phone is already set up, python3 scripts/pixner.py verify tells you whether it is healthy.",
+            "           If not, start with: python3 scripts/pixner.py setup --profile guest",
+        ]
+        if state_error:
+            lines.append("           note: %s" % state_error)
+        return lines
+    rerun = rerun_command_for(state)
+    failed = [n for n in PHASES if (phases.get(n) or {}).get("status") == "failed"]
+    if failed:
+        return [
+            "next step: %s failed. Fix the cause above, then: %s" % (failed[0], rerun),
+            "           Full detail: python3 scripts/pixner.py doctor",
+        ]
+    manual = [n for n in PHASES if (phases.get(n) or {}).get("status") == "manual"]
+    if manual:
+        return [
+            "next step: the run stopped at %s and needs you on the phone." % ", ".join(manual),
+            "           Do the OWNER ACTION steps, then: %s" % rerun,
+        ]
+    if all(_phase_satisfied(phases.get(n)) for n in PHASES):
+        return [
+            "next step: the server is set up and verified. Nothing to do.",
+            "           To confirm it is still healthy after a reboot or an unplug: python3 scripts/pixner.py verify",
+        ]
+    some_done = any((phases.get(n) or {}).get("status") == "done" for n in PHASES)
+    if some_done:
+        return [
+            "next step: the last run stopped partway. Resume it: %s" % rerun,
+            "           It resumes where it stopped; finished phases are skipped.",
+        ]
+    return [
+        "next step: the last run stopped partway (no phase finished). Start it again: %s" % rerun,
+        "           It resumes where it stopped; finished phases are skipped.",
+    ]
+
+
 def cmd_status(args):
-    state = load_state()
+    state_error = None
+    try:
+        state = load_state()
+    except PixelError as exc:
+        state = None
+        state_error = str(exc)
     print("state: %s" % state_path())
+    if state is None:
+        print("state unreadable: %s" % state_error)
+        print("")
+        for line in status_next_step(None, state_error):
+            print(line)
+        return 0
     print("schema: %s  profile_mode: %s  target_user_id: %s  guest_id: %s  key_path: %s" % (
         state.get("schema"), state.get("profile_mode"), state.get("target_user_id"),
         state.get("guest_id"), state.get("key_path")))
@@ -2091,11 +2544,35 @@ def cmd_status(args):
         print("deploy: name=%s port=%s dir=%s mode=%s container_port=%s updated_at=%s" % (
             dep.get("name"), dep.get("port"), dep.get("dir"), dep.get("mode"),
             dep.get("container_port"), dep.get("updated_at")))
+    print("")
+    for line in status_next_step(state):
+        print(line)
     return 0
+
+
+def doctor_verdict(adb_found, device_ok, ssh_ok, docker_rows, charge_policy):
+    """Pure doctor verdict; first matching rule wins. Profile-neutral wording."""
+    if not adb_found:
+        return "verdict: unknown — doctor could not read the device (adb not found)"
+    if not device_ok:
+        return ("verdict: no phone attached — plug it in, unlock it, and accept the USB "
+                "debugging prompt, then rerun doctor")
+    if not ssh_ok:
+        return ('verdict: ssh is down — the VM is not reachable from this computer; '
+                'see the hint under "ssh:" above')
+    if docker_rows is not None and docker_rows >= 1:
+        suffix = ", 80% charge limit active" if charge_policy == 2 else ""
+        return "verdict: healthy — ssh is up, Docker is running %d container(s)%s" % (docker_rows, suffix)
+    return "verdict: degraded — ssh is up but Docker reports no running containers"
 
 
 def cmd_doctor(args):
     out_lines = []
+    adb_found = False
+    device_ok = False
+    ssh_ok = False
+    docker_rows = None
+    charge_policy = None
 
     def add(text=""):
         out_lines.append(text)
@@ -2116,6 +2593,7 @@ def cmd_doctor(args):
     adb_path = None
     try:
         adb_path = find_adb()
+        adb_found = True
         add("adb: %s" % adb_path)
         ver = run_cmd([adb_path, "version"], timeout=15)
         first = ((ver.stdout or "") + (ver.stderr or "")).strip().splitlines()
@@ -2127,7 +2605,8 @@ def cmd_doctor(args):
         adb = Adb(adb_path)
         states, _rc, _err = adb.devices()
         add("devices: count=%d states=%s  (serials intentionally omitted)" % (len(states), ",".join(states) or "none"))
-        if states == ["device"]:
+        device_ok = states == ["device"]
+        if device_ok:
             sdk = (adb.shell("getprop", "ro.build.version.sdk", timeout=15).stdout or "").strip()
             build_id = (adb.shell("getprop", "ro.build.id", timeout=15).stdout or "").strip()
             add("android: sdk=%s build_id=%s" % (sdk or "?", build_id or "?"))
@@ -2146,6 +2625,7 @@ def cmd_doctor(args):
                 add("terminal[%s]: installed=%s enabled=%s version=%s package=%s" % (
                     uid, info["installed"], info["enabled"], info["version"] or "unknown", TERMINAL_PKG))
             battery = adb.shell("dumpsys", "battery", timeout=15).stdout or ""
+            charge_policy = parse_battery(battery).get("policy")
             for line in battery.splitlines():
                 if re.search(r"AC powered|USB powered|Wireless powered|status:|level:|Charging state:|Charging policy:", line):
                     add("battery: " + line.strip())
@@ -2158,6 +2638,7 @@ def cmd_doctor(args):
                 add("ssh: no adb forward tcp:%d present — probe skipped (doctor is read-only)" % SSH_PORT)
             else:
                 ok, detail = ssh_probe(key, timeout=10, allow_reset=False)
+                ssh_ok = bool(ok)
                 add("ssh: %s — %s" % ("OK" if ok else "FAIL", detail))
                 if ok:
                     cfg = sshd_t(key)
@@ -2170,12 +2651,14 @@ def cmd_doctor(args):
                     dp = ssh_exec(key, "docker ps --format '{{.Names}} | {{.Status}}'", timeout=25)
                     rows = [l.strip() for l in (dp.stdout or "").splitlines() if l.strip()]
                     if dp.returncode == 0:
+                        docker_rows = len(rows)
                         add("docker ps: " + ("; ".join(rows) if rows else "(no running containers)"))
                     else:
                         add("docker ps: unavailable (%s)" % ((dp.stderr or "").strip().splitlines() or ["error"])[-1][:120])
         else:
             add("device checks skipped: need exactly one device in state 'device'")
 
+    add(doctor_verdict(adb_found, device_ok, ssh_ok, docker_rows, charge_policy))
     text = "\n".join(out_lines) + "\n"
     sys.stdout.write(text)
     sys.stdout.flush()
@@ -2217,19 +2700,34 @@ def _in_vm_http(key, port):
     return match.group(1) if match else None
 
 
-def _deploy_guest_id(adb):
-    try:
-        gid = load_state().get("guest_id")
-        if gid is not None:
+def _deploy_guest_id(adb, state=None):
+    if state is None:
+        try:
+            state = load_state()
+        except PixelError:
+            state = {}
+    gid = (state or {}).get("guest_id")
+    if gid is not None:
+        try:
             return int(gid)
-    except PixelError:
-        pass
+        except (TypeError, ValueError):
+            pass
     env_gid = (os.environ.get("GUEST_ID") or "").strip()
     if env_gid.isdigit():
         return int(env_gid)
+    if adb is None:
+        return None
     users = fetch_users(adb)
     guests = [uid for uid, rec in users.items() if rec.get("is_guest")]
     return guests[0] if len(guests) == 1 else None
+
+
+def deploy_target_for(state, adb=None):
+    """Derive (profile, target_user) for deploy from state profile_mode/guest_id."""
+    profile = profile_mode_for_state(state)
+    if profile == "owner":
+        return profile, 0
+    return profile, _deploy_guest_id(adb, state)
 
 
 TAR_EXCLUDES = ("._*", ".git", ".env", ".env.*")
@@ -2384,14 +2882,32 @@ def _deploy_locked(args):
     if states != ["device"]:
         raise PixelError("deploy preflight: need exactly one adb device in state 'device' (count=%d states=%s); plug in/unlock the phone and rerun" % (
             len(states), ",".join(states) or "none"))
+    try:
+        state = load_state()
+    except PixelError:
+        state = new_state()
+    profile, target = deploy_target_for(state, adb)
+    if target is None:
+        raise PixelError(
+            "deploy preflight: could not determine the target user (no state guest_id, no GUEST_ID, no single Guest profile); "
+            "run setup or pass GUEST_ID=<n>"
+        )
+    fg_ok, fg_detail = require_foreground_user(adb, target)
+    deploy_rerun = "python3 scripts/pixner.py deploy --dir %s --port %d" % (args.dir, args.port)
+    if not fg_ok:
+        ctx = Ctx(args, state, profile)
+        print_manual(ctx, "deploy-foreground", fg_detail,
+                     profile_switch_steps(profile) + ["Then rerun: " + deploy_rerun],
+                     rerun=deploy_rerun)
+        return 2
     key = resolve_key_path()
     if not os.path.isfile(key):
-        raise PixelError("deploy preflight: ssh key %s not found — run setup first (python3 scripts/pixner.py setup --profile guest)" % key)
+        raise PixelError("deploy preflight: ssh key %s not found — run setup first (python3 scripts/pixner.py setup --profile %s)" % (key, profile))
     if not adb.ensure_forward(SSH_PORT):
         raise PixelError("deploy preflight: adb forward tcp:%d failed (stale forward? adb forward --remove tcp:%d)" % (SSH_PORT, SSH_PORT))
     ok, detail = ssh_probe(key)
     if not ok:
-        raise PixelError("deploy preflight: SSH failed (%s); open Terminal in the Guest profile, confirm Port control 8022, then rerun (or run verify)" % detail)
+        raise PixelError("deploy preflight: SSH failed (%s); open Terminal in the %s, confirm Port control 8022, then rerun (or run verify)" % (detail, profile_label(profile)))
 
     remote_dir = "~/apps/%s" % name
 
@@ -2478,7 +2994,7 @@ def _deploy_locked(args):
 
     # 6. Port control (best effort via ui-tap, otherwise exact owner steps)
     manual_port_steps = [
-        "On the phone in the Guest profile: Terminal app -> gear (Settings) -> Security -> Port control.",
+        "On the phone in the %s: Terminal app -> gear (Settings) -> Security -> Port control." % profile_label(profile),
         "Add port %d and make sure it is toggled ON (leave 8022 as is; ports below 1024 are rejected)." % port,
         "Then check from the host: curl -sS -m 5 http://127.0.0.1:%d/" % port,
     ]
@@ -2487,16 +3003,12 @@ def _deploy_locked(args):
     if args.skip_port_control_ui:
         port_ui_note = "skipped (--skip-port-control-ui)"
     else:
-        gid = _deploy_guest_id(adb)
-        if gid is None:
-            port_ui_note = "UI skipped: could not determine the Guest user id (use --skip-port-control-ui or add the port by hand)"
-        else:
-            try:
-                _ensure_port(adb.path, gid, port)
-                port_ui_ok = True
-                port_ui_note = "ok (port listed in Port control)"
-            except (UiStepError, PixelError) as exc:
-                port_ui_note = "UI flow did not complete: %s" % exc
+        try:
+            _ensure_port(adb.path, target, port)
+            port_ui_ok = True
+            port_ui_note = "ok (saved Port control entry verified)"
+        except (UiStepError, PixelError) as exc:
+            port_ui_note = "UI flow did not complete: %s" % exc
 
     # 7. health: in-VM curl (retry up to 20s), then host curl (retry up to 30s)
     in_vm = None
@@ -2546,7 +3058,7 @@ def _deploy_locked(args):
         return 1
     if host_code is None:
         print("", flush=True)
-        print_manual(Ctx(args, state, "guest"), "deploy-port-control-%d" % port,
+        print_manual(Ctx(args, state, profile), "deploy-port-control-%d" % port,
                      "port %d is serving inside the VM but not reachable from the host (Port control)" % port,
                      manual_port_steps,
                      rerun="python3 scripts/pixner.py deploy --dir %s --port %d  (or just curl http://127.0.0.1:%d/)" % (args.dir, port, port))
@@ -2597,8 +3109,9 @@ def build_parser():
                        help="seconds to wait for first-launch consent UI to appear (default 120; does not cover the download)")
     setup.set_defaults(func=cmd_setup)
 
-    verify = sub.add_parser("verify", help="delegate to scripts/verify.sh with SSH_KEY/GUEST_ID/SSH_PORT")
-    verify.add_argument("--profile", choices=("guest", "owner"), default="guest")
+    verify = sub.add_parser("verify", help="delegate to scripts/verify.sh with profile/target env")
+    verify.add_argument("--profile", choices=("guest", "owner"), default=None,
+                        help="profile to verify (default: inferred from state profile_mode, else guest)")
     verify.add_argument("--guest-id", type=int, default=None)
     verify.set_defaults(func=cmd_verify)
 

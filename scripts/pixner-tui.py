@@ -179,13 +179,37 @@ def _safe_field(info, key: str) -> str:
     return text or "unknown"
 
 
+def _user_gloss(raw) -> str:
+    """Plain-language account gloss for the current foreground user id."""
+    if raw is None:
+        return "unknown"
+    text = str(raw).strip()
+    if not text:
+        return "unknown"
+    if text == "0":
+        return "0 (owner profile)"
+    if text.isdigit():
+        return "%s (Guest profile)" % text
+    return text
+
+
+def _policy_gloss(policy: str) -> str:
+    if policy == "unknown":
+        return "policy unknown"
+    if policy == "2":
+        return "policy 2 = 80% charge limit active"
+    if policy == "1":
+        return "policy 1 = no charge limit"
+    return "policy %s" % policy
+
+
 def dashboard_lines(info) -> list:
     """Render status lines from a plain dict; missing keys become 'unknown'."""
     devices = _safe_field(info, "devices")
     states = _safe_field(info, "device_states")
     devices_text = devices if states == "unknown" else "%s (states: %s)" % (devices, states)
 
-    user = _safe_field(info, "current_user")
+    user = _user_gloss(info.get("current_user") if isinstance(info, dict) else None)
 
     level = _safe_field(info, "battery_level")
     policy = _safe_field(info, "battery_policy")
@@ -193,8 +217,7 @@ def dashboard_lines(info) -> list:
         battery_text = "unknown"
     else:
         lvl = "%s%%" % level if level != "unknown" else "unknown level"
-        pol = ("policy %s" % policy) if policy != "unknown" else "policy unknown"
-        battery_text = "%s (%s)" % (lvl, pol)
+        battery_text = "%s (%s)" % (lvl, _policy_gloss(policy))
 
     containers = _safe_field(info, "containers")
 
@@ -328,6 +351,14 @@ def _deploy_text(profile):
         return None
 
 
+def _refresh_text_status() -> None:
+    """Re-run quick_doctor and print the refreshed dashboard (never stale)."""
+    info = quick_doctor()
+    print("Status refreshed:")
+    for line in dashboard_lines(info):
+        print("  " + line)
+
+
 def run_text(profile: str = "guest") -> int:
     print(TITLE)
     print(TAGLINE)
@@ -368,6 +399,8 @@ def run_text(profile: str = "guest") -> int:
                 return 0
             if cmd is not None:
                 _run_child_text(cmd)
+                print("")
+                _refresh_text_status()
             continue
         try:
             cmd = build_command(match, profile=profile)
@@ -375,6 +408,8 @@ def run_text(profile: str = "guest") -> int:
             print("Error: %s" % exc)
             continue
         _run_child_text(cmd)
+        print("")
+        _refresh_text_status()
 
 
 # --------------------------------------------------------------------------
