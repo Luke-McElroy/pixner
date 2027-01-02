@@ -30,7 +30,8 @@ serial.txt
 # ---------------------------------------------------------------------------
 # Screenshots and scratch output. Screenshots of the phone can leak the device
 # serial, notifications, typed keys and pasted commands, so PNG/JPEG files are
-# ignored anywhere in the tree; this repo ships no image assets.
+# ignored anywhere in the tree. The only image asset meant to be tracked is the
+# vector banner docs/assets/banner.svg; raster screenshots stay out of git.
 # ---------------------------------------------------------------------------
 *.png
 *.jpg

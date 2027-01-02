@@ -45,7 +45,6 @@ from __future__ import annotations
 import argparse
 import base64
 import fcntl
-import hashlib
 import itertools
 import json
 import os
@@ -67,34 +66,124 @@ if str(SCRIPTS) not in sys.path:
     sys.path.insert(0, str(SCRIPTS))
 import pixner_common  # noqa: E402  (scripts/ must be on sys.path first)
 
+
+from pixner_app.connect import (  # noqa: E402
+    PRIVATE_DIR_MODE,
+    PRIVATE_FILE_MODE,
+    PixelError,
+    SSH_HOST,
+    SSH_PORT,
+    SSH_TARGET,
+    TypedStepError,
+    UiStepError,
+    _chmod_best_effort,
+    ensure_private_dir,
+    harden_state_tree,
+    now_iso,
+    stamp,
+    write_private_file,
+)
+from pixner_app.domain.android import (  # noqa: E402
+    EPHEMERAL_FALSE_RE,
+    EPHEMERAL_TRUE_RE,
+    SERVICE_UNITS,
+    SSHD_EXPECTED,
+    USERINFO_RE,
+    classify_ephemeral_text,
+    parse_battery,
+    parse_free_m_total,
+    parse_persistence_services,
+    parse_sentinel,
+    parse_service_states,
+    parse_users,
+    sentinel_command,
+    sentinel_marker,
+    sshd_missing,
+)
+from pixner_app.domain.deploy import (  # noqa: E402
+    ENV_IGNORE_PATTERNS,
+    ROLLED_BACK_MARK,
+    SWAPPED_MARK,
+    TAR_EXCLUDES,
+    _normalize_ignore_pattern,
+    _validate_app_name,
+    bare_docker_build_script,
+    bare_docker_run_script,
+    bare_docker_script,
+    check_env_dockerignore,
+    compose_build_script,
+    compose_project,
+    compose_up_script,
+    deploy_cleanup_cmd,
+    deploy_env_chmod_cmd,
+    deploy_extract_cmd,
+    deploy_prev_name,
+    deploy_stage_dir,
+    deploy_staging_name,
+    deploy_swap_cmd,
+    deploy_tar_argv,
+    deploy_token,
+    deploy_upload_cmd,
+    docker_env_file_flag,
+    dockerignore_env_missing,
+    env_mode_from_stat,
+    env_mode_ok,
+    parse_digest,
+    parse_prev_dirs,
+    parse_swap_output,
+    remove_script,
+    rollback_plan,
+    rollback_restart_script,
+    rollback_swap_cmd,
+    sha256_file,
+)
+from pixner_app.domain.policy import (  # noqa: E402
+    CHARGE_KEYS,
+    MUTATION_PHASES,
+    PHASES,
+    PROFILES,
+    UI_SCREEN_PHASES,
+    VM_RAM_MIN_MB,
+    _phase_satisfied,
+    _validate_guest_id,
+    charge_behavior_ok,
+    consent_manual_steps,
+    doctor_verdict,
+    fast_doctor_verdict,
+    foreground_manual_steps,
+    is_download_waiting,
+    profile_label,
+    profile_mode_for_state,
+    profile_switch_steps,
+    rerun_command_for,
+    resolve_verify_profile,
+    settings_manual_steps,
+    status_next_step,
+)
+from pixner_app.domain.ui_xml import (  # noqa: E402
+    _KEEP_AWAKE_RE,
+    _MEMORY_VALUE_RE,
+    _PORT_ENTRY_RID_RE,
+    _PORT_EXCLUDE_RID_RE,
+    _UI_BOUNDS_RE,
+    _dialog_confirm_button,
+    _dialog_present,
+    _is_dialog_elem,
+    _node_text,
+    _port_saved_with_parents,
+    _rid,
+    _rid_matches,
+    _row_summary,
+    _toggle_failed,
+    _ui_tree_maps,
+    settings_state_from_xml,
+    settings_state_ok,
+)
+
 SCHEMA = 1
 TERMINAL_PKG = "com.android.virtualization.terminal"
 DEFAULT_ACTIVITY = TERMINAL_PKG + "/.new2.ui.MainActivity"
-SSH_PORT = 8022
-SSH_HOST = "127.0.0.1"
-SSH_TARGET = "droid@127.0.0.1"
 
-PHASES = [
-    "preflight",
-    "profile-resolve",
-    "terminal-enable",
-    "terminal-first-launch",
-    "terminal-settings",
-    "ssh-key",
-    "vm-bootstrap",
-    "docker",
-    "charge-limit",
-    "persistence",
-    "verify",
-]
-MUTATION_PHASES = (
-    "profile-resolve",
-    "terminal-enable",
-    "terminal-first-launch",
-    "terminal-settings",
-    "charge-limit",
-)
-CHARGE_KEYS = (("adaptive_charging_enabled", "0"), ("charge_optimization_mode", "1"))
 # Consent buttons worth tapping on first launch; nothing else is ever tapped.
 CONSENT_NEEDLES = ("Install", "Allow", "While using the app", "Only this time", "Accept", "Continue")
 FORBIDDEN_TAP_WORDS = ("cancel", "deny", "don't allow", "dont allow", "remove guest", "uninstall", "delete", "decline")
@@ -105,16 +194,7 @@ KEYONLY_CONF = (
     "PermitRootLogin no\n"
     "AuthenticationMethods publickey\n"
 )
-SSHD_EXPECTED = (
-    ("passwordauthentication", "no"),
-    ("kbdinteractiveauthentication", "no"),
-    ("pubkeyauthentication", "yes"),
-    ("permitrootlogin", "no"),
-    ("authenticationmethods", "publickey"),
-)
 
-VM_RAM_MIN_MB = 3000
-PROFILES = ("guest", "owner")
 
 # Remote long-running jobs: budgets (seconds) and heartbeat labels.
 BOOTSTRAP_TIMEOUT = 600
@@ -137,82 +217,6 @@ MANUAL_TITLE = "OWNER ACTION REQUIRED — phase %s"
 MANUAL_PROMPT = "Press Enter when the owner has finished the steps above (Ctrl-C to stop)... "
 WAITING_TITLE = "WAITING — phase %s (nothing for you to do yet)"
 WAITING_PROMPT = "Press Enter once the Terminal shows the droid@...:~$ prompt (Ctrl-C to stop)... "
-
-
-def profile_label(profile):
-    return "owner profile (user 0)" if profile == "owner" else "Guest profile"
-
-
-def profile_mode_for_state(state):
-    mode = (state or {}).get("profile_mode")
-    return mode if mode in PROFILES else "guest"
-
-
-def resolve_verify_profile(explicit, state):
-    if explicit in PROFILES:
-        return explicit
-    return profile_mode_for_state(state)
-
-
-def settings_manual_steps(profile="guest"):
-    first = (
-        "Owner profile -> open Terminal -> tap the gear icon (Settings)."
-        if profile == "owner"
-        else "Guest profile -> open Terminal -> tap the gear icon (Settings)."
-    )
-    return [
-        first,
-        "Memory size -> choose 4.0 GB (applies on the next VM start).",
-        "Keep awake -> choose 1 day (dialog offers Off/1min/.../1day + OK).",
-        "Security -> Port control -> add port 8022 (toggle ON); the page should save and show 8022.",
-        "Restart the VM when convenient: close Terminal and reopen it, wait for the droid@...:~$ prompt.",
-        "Never tap 'Remove guest'.",
-    ]
-
-
-def consent_manual_steps(profile="guest"):
-    if profile == "owner":
-        first = "On the phone unlock the owner profile (user 0) and open the Terminal app if it is not already showing."
-    else:
-        first = "On the phone switch to the Guest profile (Quick Settings user switcher) and open the Terminal app if it is not already showing."
-    return [
-        first,
-        "Accept the first-run permission dialogs (tap Allow / While using the app).",
-        "Accept the image download consent (tap Install, ~607 MB). Keep the phone on Wi-Fi and do NOT force-stop Terminal while it downloads.",
-        "Wait until the Debian VM finishes booting and the Terminal shows a prompt like droid@...:~$.",
-        "Never tap 'Remove guest'.",
-    ]
-
-
-def profile_switch_steps(profile="guest"):
-    if profile == "owner":
-        return [
-            "On the phone: unlock the phone (owner profile, user 0).",
-            "Open the Terminal app in the owner profile and wait for the droid@...:~$ prompt.",
-        ]
-    return [
-        "On the phone: unlock the OWNER profile first (the Guest will not run until you do).",
-        "Switch to the Guest profile (Quick Settings user tile).",
-        "Open Terminal and wait for the droid@...:~$ prompt.",
-    ]
-
-
-def foreground_manual_steps(profile, rerun):
-    steps = profile_switch_steps(profile)
-    steps.append("Then rerun: " + rerun)
-    return steps
-
-
-class PixelError(Exception):
-    """Hard failure -> exit 1 (unless raised inside a phase, which marks it failed)."""
-
-
-class UiStepError(Exception):
-    """A best-effort UI automation sub-step could not be completed safely."""
-
-
-class TypedStepError(Exception):
-    """Typing into the Terminal could not be done safely."""
 
 
 # ---------------------------------------------------------------------------
@@ -245,14 +249,6 @@ class _Log:
 log = _Log()
 
 
-def now_iso():
-    return datetime.now().astimezone().isoformat(timespec="seconds")
-
-
-def stamp():
-    return datetime.now().strftime("%Y%m%dT%H%M%S")
-
-
 # ---------------------------------------------------------------------------
 # process helpers
 # ---------------------------------------------------------------------------
@@ -268,15 +264,6 @@ def run_cmd(argv, timeout=30, input=None, env=None, cwd=None):
         return subprocess.CompletedProcess(argv, 127, "", str(exc))
 
 
-def run_bytes(argv, timeout=120, input=None, env=None):
-    try:
-        return subprocess.run(argv, input=input, capture_output=True, timeout=timeout, env=env)
-    except subprocess.TimeoutExpired:
-        return subprocess.CompletedProcess(argv, 124, b"", ("timed out after %ss" % timeout).encode())
-    except FileNotFoundError as exc:
-        return subprocess.CompletedProcess(argv, 127, b"", str(exc).encode())
-
-
 # ---------------------------------------------------------------------------
 # state / lock
 # ---------------------------------------------------------------------------
@@ -289,54 +276,6 @@ def state_dir():
 
 def state_path():
     return state_dir() / "state.json"
-
-
-PRIVATE_DIR_MODE = pixner_common.PRIVATE_DIR_MODE
-PRIVATE_FILE_MODE = pixner_common.PRIVATE_FILE_MODE
-
-
-def _chmod_best_effort(path, mode):
-    try:
-        os.chmod(path, mode)
-    except OSError:
-        pass
-
-
-def ensure_private_dir(path):
-    """Create (if needed) a directory and force it to 0700."""
-    path = Path(path)
-    path.mkdir(parents=True, exist_ok=True, mode=PRIVATE_DIR_MODE)
-    _chmod_best_effort(path, PRIVATE_DIR_MODE)
-    return path
-
-
-def harden_state_tree(root=None):
-    """One-time correction of an existing state tree: dirs 0700, files 0600.
-
-    Idempotent; called on startup so an older, world-readable state dir/log
-    tree is narrowed before new artifacts are written into it.
-    """
-    base = Path(root) if root is not None else state_dir()
-    if not base.is_dir():
-        return
-    _chmod_best_effort(base, PRIVATE_DIR_MODE)
-    for dirpath, dirnames, filenames in os.walk(base):
-        for name in dirnames:
-            _chmod_best_effort(os.path.join(dirpath, name), PRIVATE_DIR_MODE)
-        for name in filenames:
-            _chmod_best_effort(os.path.join(dirpath, name), PRIVATE_FILE_MODE)
-
-
-def write_private_file(path, text, private_parent=False):
-    """Write text to path with mode 0600; optionally force the parent dir 0700."""
-    path = Path(path)
-    if private_parent:
-        ensure_private_dir(path.parent)
-    else:
-        path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text(text, encoding="utf-8")
-    _chmod_best_effort(path, PRIVATE_FILE_MODE)
-    return path
 
 
 def new_state():
@@ -501,59 +440,6 @@ def forward_present(adb, port):
 # ---------------------------------------------------------------------------
 # device queries
 # ---------------------------------------------------------------------------
-USERINFO_RE = re.compile(r"UserInfo\{(\d+):([^:}]*):([^}]*)\}")
-# Explicit ephemeral markers only: tri-state (True / False / None=unknown).
-# Note the substring trap: "isEphemeral=false" contains "ephemeral" but is a
-# false marker, never true.
-EPHEMERAL_TRUE_RE = re.compile(
-    r"(?<![A-Za-z0-9_])FLAG_EPHEMERAL[A-Z0-9_]*"
-    r"|(?<![A-Za-z0-9_])is_?ephemeral\s*[:=]\s*(?:true|1)(?![A-Za-z0-9_])",
-    re.I,
-)
-EPHEMERAL_FALSE_RE = re.compile(
-    r"(?<![A-Za-z0-9_])is_?ephemeral\s*[:=]\s*(?:false|0)(?![A-Za-z0-9_])",
-    re.I,
-)
-
-
-def classify_ephemeral_text(text):
-    """Return True / False / None (unknown) from explicit ephemeral markers."""
-    if not text:
-        return None
-    if EPHEMERAL_TRUE_RE.search(text):
-        return True
-    if EPHEMERAL_FALSE_RE.search(text):
-        return False
-    return None
-
-
-def parse_users(text):
-    """Parse UserInfo records from cmd user list -v / dumpsys user / pm list users.
-
-    ``ephemeral`` is tri-state: True (explicit ephemeral marker), False
-    (explicit persistent marker) or None (no marker => unknown; callers must
-    fail closed, never assume persistent).
-    """
-    users = {}
-    for line in (text or "").splitlines():
-        for match in USERINFO_RE.finditer(line):
-            uid = int(match.group(1))
-            rec = users.setdefault(uid, {"id": uid, "name": "", "flags": "", "is_guest": False, "ephemeral": None})
-            if match.group(2) and not rec["name"]:
-                rec["name"] = match.group(2)
-            if match.group(3) and not rec["flags"]:
-                rec["flags"] = match.group(3)
-            if "GUEST" in line:
-                rec["is_guest"] = True
-            marker = classify_ephemeral_text(line)
-            if marker is True:
-                rec["ephemeral"] = True
-            elif marker is False and rec["ephemeral"] is None:
-                rec["ephemeral"] = False
-    for rec in users.values():
-        if re.match(r"^guest(\s|$)", rec["name"] or "", re.I):
-            rec["is_guest"] = True
-    return users
 
 
 def fetch_users(adb):
@@ -624,23 +510,6 @@ def dumpsys_pkg_user(adb, target):
         "installed": bool(re.search(r"(^|\s)installed=true(\s|$)", sec)),
         "enabled": bool(re.search(r"(^|\s)enabled=1(\s|$)", sec)),
         "version": version_match.group(1) if version_match else None,
-    }
-
-
-def parse_battery(text):
-    def grab(pattern, cast=str):
-        match = re.search(pattern, text or "", re.M)
-        if not match:
-            return None
-        try:
-            return cast(match.group(1))
-        except ValueError:
-            return None
-    return {
-        "ac": (grab(r"^\s*AC powered:\s*(\w+)") or "").lower() == "true",
-        "level": grab(r"^\s*level:\s*(\d+)", int),
-        "status": grab(r"^\s*status:\s*(\d+)", int),
-        "policy": grab(r"^\s*Charging policy:\s*(\d+)", int),
     }
 
 
@@ -729,15 +598,6 @@ def sshd_t(key_path):
     if proc.returncode != 0:
         return None
     return proc.stdout or ""
-
-
-def sshd_missing(cfg):
-    missing = []
-    for key, want in SSHD_EXPECTED:
-        match = re.search(r"^%s\s+(\S+)" % key, cfg or "", re.M | re.I)
-        if not match or match.group(1).lower() != want:
-            missing.append("%s=%s" % (key, want))
-    return missing
 
 
 def scp_to(key_path, local, remote_dir="~/"):
@@ -1057,16 +917,6 @@ def _tap_contains(adb_path, user, needle, index=None, expect=None, retries=0):
     return stdout.strip()
 
 
-_UI_BOUNDS_RE = re.compile(r"\[(-?\d+),(-?\d+)\]\[(-?\d+),(-?\d+)\]")
-_PORT_ENTRY_RID_RE = re.compile(
-    r"(saved|allowed)[_-]?port|port[_-]?(entry|item|row|list|saved|\d+)|port[_-]?control[_-]?(entry|item|row)",
-    re.I,
-)
-_PORT_EXCLUDE_RID_RE = re.compile(r"(port[_-]?edit|add[_-]?port|port[_-]?input|port[_-]?control)", re.I)
-_MEMORY_VALUE_RE = re.compile(r"^4(?:\.0+)?\s*GB$", re.I)
-_KEEP_AWAKE_RE = re.compile(r"^1\s*day$", re.I)
-
-
 def ui_dump_xml(adb_path, user=None):
     """Return the raw uiautomator hierarchy XML (read-only; no navigation)."""
     proc = uitap_run(adb_path, user, "dump", timeout=90)
@@ -1077,173 +927,8 @@ def ui_dump_xml(adb_path, user=None):
     return xml_text
 
 
-def _rid(elem):
-    return (elem.attrib.get("resource-id") or "").strip()
-
-
-def _rid_matches(elem, suffix):
-    rid = _rid(elem)
-    return rid == suffix or rid.endswith(":id/" + suffix) or rid.endswith("/" + suffix)
-
-
-def _is_dialog_elem(elem):
-    rid = _rid(elem)
-    cls = (elem.attrib.get("class") or "").lower()
-    if rid in ("android:id/parentPanel", "android:id/alertTitle") or rid.endswith(":id/alertTitle"):
-        return True
-    return "dialog" in cls
-
-
-def _ui_tree_maps(root):
-    """Return (dialog_ids, parents) keyed by id(elem), for one parsed dump."""
-    parents = {}
-    dialog_ids = set()
-    stack = [(root, None, False)]
-    while stack:
-        elem, parent, under_dialog = stack.pop()
-        if parent is not None:
-            parents[id(elem)] = parent
-        is_dialog = under_dialog or _is_dialog_elem(elem)
-        if is_dialog and elem is not root:
-            dialog_ids.add(id(elem))
-        for child in list(elem):
-            stack.append((child, elem, is_dialog))
-    return dialog_ids, parents
-
-
-def _node_text(elem):
-    return ((elem.attrib.get("text") or "") + " " + (elem.attrib.get("content-desc") or "")).strip()
-
-
-def _dialog_present(root):
-    for elem in root.iter():
-        if elem is root:
-            continue
-        if _is_dialog_elem(elem):
-            return True
-    return False
-
-
-def _row_summary(root, dialog_ids, row_id, label):
-    for elem in root.iter():
-        if id(elem) in dialog_ids or not _rid_matches(elem, row_id):
-            continue
-        for child in elem.iter():
-            if child is elem:
-                continue
-            if _rid_matches(child, "text1") or _rid(child).endswith(":id/text1"):
-                text = (child.attrib.get("text") or "").strip()
-                if text:
-                    return text
-        for child in elem.iter():
-            if child is elem:
-                continue
-            text = (child.attrib.get("text") or "").strip()
-            if text and text != label:
-                return text
-    return None
-
-
-def _toggle_failed(container):
-    """True if a saved-port entry exposes a toggle/checked state that is not ON."""
-    for node in container.iter():
-        rid = _rid(node)
-        cls = (node.attrib.get("class") or "").lower()
-        checkable = (node.attrib.get("checkable") or "").lower() == "true"
-        looks_toggle = (
-            checkable
-            or "switch" in cls
-            or "toggle" in cls
-            or "checkbox" in cls
-            or re.search(r"(toggle|switch)", rid, re.I) is not None
-        )
-        if not looks_toggle:
-            continue
-        checked = node.attrib.get("checked")
-        if checked is not None and checked.strip().lower() != "true":
-            return True
-    return False
-
-
-def _port_saved_with_parents(root, dialog_ids, parents, port):
-    token = re.compile(r"(?<!\d)%d(?!\d)" % int(port))
-    for elem in root.iter():
-        if id(elem) in dialog_ids:
-            continue
-        if not token.search(_node_text(elem)):
-            continue
-        if _PORT_EXCLUDE_RID_RE.search(_rid(elem)):
-            continue
-        if "edittext" in (elem.attrib.get("class") or "").lower():
-            continue
-        container = None
-        node = elem
-        while node is not None:
-            rid = _rid(node)
-            if _PORT_ENTRY_RID_RE.search(rid):
-                container = node
-                break
-            if _PORT_EXCLUDE_RID_RE.search(rid):
-                break
-            node = parents.get(id(node))
-        if container is not None and not _toggle_failed(container):
-            return True
-    return False
-
-
-def settings_state_from_xml(xml_text, port=SSH_PORT):
-    """Parse SAVED Terminal settings from a uiautomator dump.
-
-    Values are proven by row resource-ID + summary child text, with dialog
-    windows excluded; an open dialog makes the state unproven.
-    """
-    try:
-        root = ET.fromstring(xml_text)
-    except ET.ParseError as exc:
-        raise UiStepError("could not parse the UI dump XML: %s" % exc)
-    dialog_ids, parents = _ui_tree_maps(root)
-    return {
-        "dialog_present": _dialog_present(root),
-        "memory": _row_summary(root, dialog_ids, "row_memory", "Memory size"),
-        "keep_awake": _row_summary(root, dialog_ids, "row_keep_awake", "Keep awake"),
-        "port_saved": _port_saved_with_parents(root, dialog_ids, parents, port),
-    }
-
-
-def settings_state_ok(state):
-    if not state:
-        return False, "settings UI not readable"
-    if state.get("dialog_present"):
-        return False, "a dialog is open; saved settings are not proven"
-    memory = state.get("memory")
-    awake = state.get("keep_awake")
-    port_saved = bool(state.get("port_saved"))
-    memory_ok = bool(memory and _MEMORY_VALUE_RE.match(memory.strip()))
-    awake_ok = bool(awake and _KEEP_AWAKE_RE.match(awake.strip()))
-    if memory_ok and awake_ok and port_saved:
-        return True, "UI shows Memory size 4.0 GB, Keep awake 1 day, saved Port control 8022"
-    return False, "settings not confirmed via UI (memory_4gb=%s keep_awake_1day=%s saved_port_8022=%s dialog=%s)" % (
-        memory_ok, awake_ok, port_saved, bool(state.get("dialog_present")))
-
-
 def _read_settings_state(adb_path, user):
     return settings_state_from_xml(ui_dump_xml(adb_path, user), SSH_PORT)
-
-
-def _dialog_confirm_button(root, dialog_ids):
-    preferred = ("OK", "Save", "Done", "Add")
-    best = None
-    for elem in root.iter():
-        if id(elem) not in dialog_ids:
-            continue
-        text = (elem.attrib.get("text") or "").strip()
-        rid = _rid(elem)
-        if text in preferred or rid.endswith(":id/button1"):
-            bounds = elem.attrib.get("bounds") or ""
-            match = _UI_BOUNDS_RE.search(bounds)
-            if match:
-                best = tuple(int(v) for v in match.groups())
-    return best
 
 
 def _dismiss_dialogs(adb_path, user, max_rounds=3):
@@ -1502,8 +1187,6 @@ class Ctx:
         self.state = state
         self.profile = profile
         self.adb = None
-        self.users = {}
-        self.current_user = None
         self.sdk = None
         self.non_interactive = bool(getattr(args, "non_interactive", False))
         self.skip_ui = bool(getattr(args, "skip_ui", False))
@@ -1531,22 +1214,6 @@ class Ctx:
 
     def rerun_command(self):
         return rerun_command_for(self.state, skip_ui=self.skip_ui, skip_docker=self.skip_docker)
-
-
-def rerun_command_for(state, skip_ui=False, skip_docker=False):
-    profile = profile_mode_for_state(state)
-    cmd = "python3 scripts/pixner.py setup --profile " + profile
-    gid = (state or {}).get("guest_id")
-    if profile == "guest" and gid is not None:
-        try:
-            cmd += " --guest-id %d" % int(gid)
-        except (TypeError, ValueError):
-            pass
-    if skip_ui:
-        cmd += " --skip-ui"
-    if skip_docker:
-        cmd += " --skip-docker"
-    return cmd
 
 
 def mark(ctx, name, status, detail=""):
@@ -1588,9 +1255,6 @@ def preflight_check(ctx):
     if cur != 0:
         return False, "current user is %s, owner (0) required" % cur
     return True, "owner profile active, one device ready"
-
-
-UI_SCREEN_PHASES = ("terminal-first-launch", "terminal-settings")
 
 
 def _pending_mutations(ctx):
@@ -1660,7 +1324,6 @@ def run_preflight(ctx):
     users = fetch_users(ctx.adb)
     if not users:
         raise PixelError("could not read the Android user list (pm list users / cmd user list -v empty); unlock the phone and rerun")
-    ctx.users = users
     if not terminal_present(ctx.adb, users):
         raise PixelError(
             "%s not found on this device (SDK %d). Unsupported build: update Android to a version whose "
@@ -1671,7 +1334,6 @@ def run_preflight(ctx):
     cur = current_user(ctx.adb)
     if cur is None:
         raise PixelError("could not read the current foreground user (am get-current-user); unlock the phone and rerun")
-    ctx.current_user = cur
     if cur != 0:
         pending = _pending_mutations(ctx)
         if pending:
@@ -1692,19 +1354,6 @@ def run_preflight(ctx):
 # ---------------------------------------------------------------------------
 # phase: profile-resolve
 # ---------------------------------------------------------------------------
-def _validate_guest_id(users, gid):
-    rec = users.get(int(gid))
-    if rec is None:
-        raise PixelError("user id %s does not exist in the live user list" % gid)
-    ephemeral = rec.get("ephemeral")
-    if ephemeral is not False:
-        if ephemeral is True:
-            return "user %s is ephemeral (FLAG_EPHEMERAL / explicit ephemeral marker)" % gid
-        return ("user %s: ephemeral status is unknown (no explicit persistent marker); "
-                "refusing to trust it as a persistent Guest" % gid)
-    if not rec.get("is_guest"):
-        return "user %s is not a GUEST-type user (name=%r flags=%r)" % (gid, rec.get("name"), rec.get("flags"))
-    return None
 
 
 def check_profile_resolve(ctx):
@@ -1855,14 +1504,6 @@ def check_terminal_launch(ctx):
     if nodes:
         return True, "terminal prompt 'droid@' visible"
     return False, "terminal prompt 'droid@' not visible yet"
-
-
-def is_download_waiting(taps_made, install_tapped, dump_failures, prompt_nodes):
-    """True only when ALL hold: >=1 consent tap this invocation, the last
-    tapped needle was Install (case-insensitive), zero UI dump failures at the
-    deadline, and no droid@ prompt node is visible."""
-    return bool(taps_made and int(taps_made) >= 1 and install_tapped
-                and dump_failures == 0 and not prompt_nodes)
 
 
 def run_terminal_launch(ctx):
@@ -2061,17 +1702,6 @@ def _ensure_keyonly(ctx, key):
         raise PixelError("sshd -T is not key-only after hardening (missing: %s)" % ", ".join(missing))
 
 
-def parse_free_m_total(text):
-    """Return the Mem: total in MB from `free -m` output, or None."""
-    for line in (text or "").splitlines():
-        stripped = line.strip()
-        if stripped.startswith("Mem:"):
-            parts = stripped.split()
-            if len(parts) >= 2 and re.fullmatch(r"\d+", parts[1]):
-                return int(parts[1])
-    return None
-
-
 def vm_ram_ok(key, timeout=20):
     """Ask the VM for `free -m` and require >= VM_RAM_MIN_MB total."""
     proc = ssh_exec(key, "free -m", timeout=timeout)
@@ -2148,21 +1778,6 @@ _SENTINEL_COUNTER = itertools.count(1)
 def new_sentinel_token():
     """Per-invocation sentinel token (pid + counter + random suffix)."""
     return "%d_%d_%s" % (os.getpid(), next(_SENTINEL_COUNTER), os.urandom(2).hex())
-
-
-def sentinel_command(cmd, token):
-    """Wrap a typed command so its exit status is echoed with a unique marker."""
-    return "%s; rc=$?; echo PIXNER_DONE_%s:$rc" % (cmd, token)
-
-
-def sentinel_marker(token):
-    return "PIXNER_DONE_%s:" % token
-
-
-def parse_sentinel(text, token):
-    """Return the rc from PIXNER_DONE_<token>:<rc> in `text`, or None."""
-    match = re.search(r"PIXNER_DONE_%s:(-?\d+)" % re.escape(token), text or "")
-    return int(match.group(1)) if match else None
 
 
 def sentinel_from_nodes(nodes, token):
@@ -2389,17 +2004,6 @@ def check_charge_limit(ctx):
     return _charge_users_ok(ctx, users)
 
 
-def charge_behavior_ok(foreground_ok, ac, policy, pct):
-    """Behavioral proof for the charge limit (keys read back 0/1 is not proof).
-
-    Succeeds only when the target user is in the foreground, the phone is on
-    AC, and dumpsys battery reports the limit policy (``Charging policy: 2``).
-    ``pct`` is the battery level; it is informational here (the caller uses it
-    to tell "still charging up to 80%" apart from a calibration charge).
-    """
-    return bool(foreground_ok) and bool(ac) and policy == 2
-
-
 def run_charge_limit(ctx):
     env = os.environ.copy()
     if ctx.adb:
@@ -2476,35 +2080,6 @@ PERSISTENCE_SERVICES_CMD = (
     'for u in ssh docker; do printf "PIXNER[%s] enabled=%s active=%s\\n" "$u" '
     '"$(systemctl is-enabled $u 2>&1)" "$(systemctl is-active $u 2>&1)"; done'
 )
-SERVICE_UNITS = ("ssh", "docker")
-
-
-def parse_service_states(text):
-    """Parse PIXNER[unit] enabled=X active=Y lines into a dict."""
-    states = {}
-    for line in (text or "").splitlines():
-        match = re.match(r"^\s*PIXNER\[(\w+)\]\s+enabled=(\S+)\s+active=(\S+)\s*$", line)
-        if match:
-            states[match.group(1)] = {"enabled": match.group(2), "active": match.group(3)}
-    return states
-
-
-def parse_persistence_services(text):
-    """Precise service check: ssh.service and docker.service must be exactly
-    enabled=active; disabled/missing/other values are False."""
-    states = parse_service_states(text)
-    bad = []
-    for unit in SERVICE_UNITS:
-        rec = states.get(unit)
-        if rec is None:
-            bad.append("%s.service missing from systemctl output" % unit)
-        elif rec["enabled"] != "enabled":
-            bad.append("%s.service is enabled=%s (need enabled)" % (unit, rec["enabled"]))
-        elif rec["active"] != "active":
-            bad.append("%s.service is active=%s (need active)" % (unit, rec["active"]))
-    if bad:
-        return False, "; ".join(bad)
-    return True, "ssh.service and docker.service are enabled and active"
 
 
 def check_persistence(ctx):
@@ -2881,57 +2456,6 @@ def cmd_verify(args):
         log.close()
 
 
-def _phase_satisfied(rec):
-    status = (rec or {}).get("status")
-    if status == "done":
-        return True
-    if status == "skipped":
-        return not str((rec or {}).get("detail") or "").startswith("blocked by")
-    return False
-
-
-def status_next_step(state, state_error=None):
-    """Pure next-step lines for `status`; first matching variant wins."""
-    phases = (state or {}).get("phases") or {}
-    if state is None or not phases:
-        lines = [
-            "next step: no pixner setup run is recorded on this computer, so there is nothing to resume.",
-            "           If the phone is already set up, python3 scripts/pixner.py verify tells you whether it is healthy.",
-            "           If not, start with: python3 scripts/pixner.py setup --profile guest",
-        ]
-        if state_error:
-            lines.append("           note: %s" % state_error)
-        return lines
-    rerun = rerun_command_for(state)
-    failed = [n for n in PHASES if (phases.get(n) or {}).get("status") == "failed"]
-    if failed:
-        return [
-            "next step: %s failed. Fix the cause above, then: %s" % (failed[0], rerun),
-            "           Full detail: python3 scripts/pixner.py doctor",
-        ]
-    manual = [n for n in PHASES if (phases.get(n) or {}).get("status") == "manual"]
-    if manual:
-        return [
-            "next step: the run stopped at %s and needs you on the phone." % ", ".join(manual),
-            "           Do the OWNER ACTION steps, then: %s" % rerun,
-        ]
-    if all(_phase_satisfied(phases.get(n)) for n in PHASES):
-        return [
-            "next step: the server is set up and verified. Nothing to do.",
-            "           To confirm it is still healthy after a reboot or an unplug: python3 scripts/pixner.py verify",
-        ]
-    some_done = any((phases.get(n) or {}).get("status") == "done" for n in PHASES)
-    if some_done:
-        return [
-            "next step: the last run stopped partway. Resume it: %s" % rerun,
-            "           It resumes where it stopped; finished phases are skipped.",
-        ]
-    return [
-        "next step: the last run stopped partway (no phase finished). Start it again: %s" % rerun,
-        "           It resumes where it stopped; finished phases are skipped.",
-    ]
-
-
 def cmd_status(args):
     state_error = None
     try:
@@ -2969,32 +2493,6 @@ def cmd_status(args):
     for line in status_next_step(state):
         print(line)
     return 0
-
-
-def doctor_verdict(adb_found, device_ok, ssh_ok, docker_rows, charge_policy):
-    """Pure doctor verdict; first matching rule wins. Profile-neutral wording."""
-    if not adb_found:
-        return "verdict: unknown — doctor could not read the device (adb not found)"
-    if not device_ok:
-        return ("verdict: no phone attached — plug it in, unlock it, and accept the USB "
-                "debugging prompt, then rerun doctor")
-    if not ssh_ok:
-        return ('verdict: ssh is down — the VM is not reachable from this computer; '
-                'see the hint under "ssh:" above')
-    if docker_rows is not None and docker_rows >= 1:
-        suffix = ", 80% charge limit active" if charge_policy == 2 else ""
-        return "verdict: healthy — ssh is up, Docker is running %d container(s)%s" % (docker_rows, suffix)
-    return "verdict: degraded — ssh is up but Docker reports no running containers"
-
-
-def fast_doctor_verdict(adb_found, device_ok):
-    """Pure `doctor --fast` verdict: claims only the checks that actually ran."""
-    if not adb_found:
-        return "verdict: unknown — doctor could not read the device (adb not found)"
-    if not device_ok:
-        return ("verdict: no phone attached — plug it in, unlock it, and accept the USB "
-                "debugging prompt, then rerun doctor")
-    return "verdict: partial (--fast) — phone attached, battery read; full doctor for ssh/docker"
 
 
 def cmd_doctor(args):
@@ -3125,12 +2623,6 @@ def cmd_doctor(args):
 # ---------------------------------------------------------------------------
 # deploy
 # ---------------------------------------------------------------------------
-def sha256_file(path):
-    digest = hashlib.sha256()
-    with open(path, "rb") as fh:
-        for chunk in iter(lambda: fh.read(1 << 20), b""):
-            digest.update(chunk)
-    return digest.hexdigest()
 
 
 def _host_http(port):
@@ -3179,178 +2671,6 @@ def deploy_target_for(state, adb=None):
     return profile, _deploy_guest_id(adb, state)
 
 
-TAR_EXCLUDES = ("._*", ".git", ".env", ".env.*")
-ENV_IGNORE_PATTERNS = (".env", ".env.*")
-
-
-def deploy_tar_argv(src):
-    """Tar argv for the deploy stream: no resource forks, VCS, or dotenv files."""
-    argv = ["tar"]
-    for pattern in TAR_EXCLUDES:
-        argv += ["--exclude", pattern]
-    argv += ["-czf", "-", "-C", str(src), "."]
-    return argv
-
-
-def _normalize_ignore_pattern(pattern):
-    pattern = pattern.strip()
-    while pattern.startswith("./"):
-        pattern = pattern[2:]
-    pattern = pattern.lstrip("/")
-    if pattern.startswith("**/"):
-        pattern = pattern[3:]
-    return pattern
-
-
-def dockerignore_env_missing(text):
-    """Return the required dotenv ignore patterns missing from .dockerignore text.
-
-    Both ``.env`` and ``.env.*`` must be excluded; a later ``!`` negation that
-    re-includes either one makes the exclusion ineffective for that pattern.
-    """
-    covered = set()
-    negated = set()
-    for raw in (text or "").splitlines():
-        line = raw.strip()
-        if not line or line.startswith("#"):
-            continue
-        is_negation = line.startswith("!")
-        pattern = _normalize_ignore_pattern(line[1:] if is_negation else line)
-        if is_negation:
-            if pattern == ".env":
-                negated.add(".env")
-            elif pattern == ".env.*" or pattern == ".env*" or pattern.startswith(".env."):
-                negated.add(".env.*")
-            if pattern == ".env*":
-                negated.add(".env")
-            continue
-        if pattern in (".env", ".env*"):
-            covered.add(".env")
-        if pattern in (".env.*", ".env*"):
-            covered.add(".env.*")
-    return [pat for pat in ENV_IGNORE_PATTERNS if pat not in covered or pat in negated]
-
-
-def check_env_dockerignore(src, has_env):
-    """Gate before build: when .env exists, the build context must exclude it.
-
-    Returns None when the deploy may proceed, or a PixelError-ready message
-    with instructions. No file contents are ever read or printed.
-    """
-    if not has_env:
-        return None
-    path = Path(src) / ".dockerignore"
-    if not path.is_file():
-        return (
-            "deploy: %s/.env exists but %s is missing; Docker would send .env values into the "
-            "build context. Create .dockerignore in the app directory containing the lines "
-            "`.env` and `.env.*` (and never COPY .env into the image), then rerun."
-            % (src, path)
-        )
-    try:
-        text = path.read_text(encoding="utf-8", errors="replace")
-    except OSError as exc:
-        return "deploy: could not read %s (%s); refusing to build with a .env present" % (path, exc)
-    missing = dockerignore_env_missing(text)
-    if missing:
-        return (
-            "deploy: %s exists but does not effectively exclude %s from the build context "
-            "(a .env file is present); add those lines to %s (and never COPY .env into the "
-            "image), then rerun." % (path, " and ".join("`%s`" % p for p in missing), path)
-        )
-    return None
-
-
-def deploy_env_chmod_cmd(name, workdir=None):
-    """Remote command: chmod 600 the deployed .env and print its mode.
-
-    workdir overrides the directory (staging); the default is ~/apps/<name>.
-    """
-    base = workdir or ("$HOME/apps/%s" % name)
-    return 'chmod 600 "%s/.env" && stat -c %%a "%s/.env"' % (base, base)
-
-
-def env_mode_from_stat(stdout):
-    lines = [line.strip() for line in (stdout or "").splitlines() if line.strip()]
-    return lines[-1] if lines else ""
-
-
-def env_mode_ok(rc, stdout):
-    return rc == 0 and env_mode_from_stat(stdout) == "600"
-
-
-def docker_env_file_flag(has_env, name, workdir=None):
-    if not has_env:
-        return ""
-    base = workdir or ("$HOME/apps/%s" % name)
-    return ' --env-file "%s/.env"' % base
-
-
-def bare_docker_build_script(image, workdir):
-    """Remote script: build the (already version-tagged) image in workdir."""
-    return 'set -e\ncd "%s"\ndocker build -t %s .\n' % (workdir, image)
-
-
-def bare_docker_run_script(name, image, port, cport, has_env, workdir=None):
-    """Remote script: (re)create the container from an already-built image."""
-    return (
-        "set -e\n"
-        "docker rm -f %s >/dev/null 2>&1 || true\n"
-        "docker run -d --name %s --restart unless-stopped%s -p %d:%d %s\n"
-        % (name, name, docker_env_file_flag(has_env, name, workdir), port, cport, image)
-    )
-
-
-def bare_docker_script(name, image, port, cport, has_env):
-    """Remote script for a bare-Dockerfile deploy (passes --env-file when .env exists)."""
-    workdir = "$HOME/apps/%s" % name
-    return (bare_docker_build_script(image, workdir)
-            + bare_docker_run_script(name, image, port, cport, has_env, workdir))
-
-
-def compose_project(name):
-    """Compose project name pinned to the app name (stable across staging dirs).
-
-    Compose v2 project names allow only [a-z0-9_-], so dots map to '-'.
-    Before staging, compose derived the project from the ~/apps/<name>
-    basename; pinning `-p <project>` keeps the same container/network/image
-    names now that the build happens in a .staging-* directory. Compose keeps
-    its default <project>-<service> image naming (no per-deploy tag needed:
-    `up -d --no-build` after a build in staging recreates containers from the
-    just-built image). Bare Dockerfiles get an explicit version tag
-    pixner/<name>:<token> instead.
-    """
-    return re.sub(r"[^a-z0-9_-]", "-", name.lower())
-
-
-def compose_build_script(project, workdir):
-    return 'set -e\ncd "%s"\ndocker compose -p %s build\n' % (workdir, project)
-
-
-def compose_up_script(project, workdir):
-    return 'set -e\ncd "%s"\ndocker compose -p %s up -d --no-build\n' % (workdir, project)
-
-
-# -- deploy staging / swap / rollback helpers (pure or remote-script builders) --
-SWAPPED_MARK = "PIXNER_SWAPPED"
-ROLLED_BACK_MARK = "PIXNER_ROLLED_BACK"
-
-
-def deploy_token():
-    """Run-unique token for the staging dir and (bare) image tag."""
-    return "%s-%s" % (stamp(), os.urandom(3).hex())
-
-
-def deploy_staging_name(name, token):
-    """Staging directory basename under ~/apps (never the live app dir)."""
-    return ".staging-%s-%s" % (name, token)
-
-
-def deploy_prev_name(name, ts):
-    """Previous-version directory basename under ~/apps."""
-    return "%s.prev-%s" % (name, ts)
-
-
 def spool_deploy_tar(src, dest=None):
     """Tar src into a private (0600) temp FILE; return (path, sha256).
 
@@ -3386,187 +2706,6 @@ def ssh_stream_file(key_path, remote_cmd, local_path, timeout=300):
         return subprocess.CompletedProcess(argv, 127, b"", str(exc).encode())
 
 
-def parse_digest(text):
-    """First 64-hex sha256 digest in text, or None."""
-    match = re.search(r"\b([0-9a-f]{64})\b", text or "")
-    return match.group(1) if match else None
-
-
-def deploy_stage_dir(name, token):
-    """Remote staging dir path in $HOME form (used inside remote shell cmds)."""
-    return "$HOME/apps/%s" % deploy_staging_name(name, token)
-
-
-def deploy_upload_cmd(staging):
-    """Remote shell: create a NEW staging dir and stream stdin into its tar."""
-    return (
-        "set -e\n"
-        'mkdir -p "$HOME/apps"\n'
-        'stage="$HOME/apps/%s"\n'
-        'rm -rf "$stage"\n'
-        'mkdir -p "$stage"\n'
-        'cat > "$stage/.deploy.tar"\n'
-        'sha256sum "$stage/.deploy.tar"\n'
-    ) % staging
-
-
-def deploy_extract_cmd(staging):
-    """Remote shell: extract the uploaded tar inside staging, then drop the tar."""
-    return (
-        "set -e\n"
-        'stage="$HOME/apps/%s"\n'
-        'tar -xzf "$stage/.deploy.tar" -C "$stage"\n'
-        'rm -f "$stage/.deploy.tar"\n'
-    ) % staging
-
-
-def deploy_cleanup_cmd(staging):
-    """Remote shell: remove a staging dir (never touches the live app dir)."""
-    return 'rm -rf "$HOME/apps/%s"' % staging
-
-
-def deploy_swap_cmd(name, staging, ts):
-    """Remote shell: move current aside to .prev-<ts>, staging -> live.
-
-    Older .prev-* dirs for this app are pruned after a successful move; the
-    newest one is always kept. Prints PIXNER_SWAPPED moved=1|0 prev=<dir>.
-    """
-    prev = deploy_prev_name(name, ts)
-    return (
-        "set -e\n"
-        'cd "$HOME/apps"\n'
-        'name="%s"\n'
-        'stage="%s"\n'
-        'prev="%s"\n'
-        '[ -d "$stage" ] || { echo "staging dir missing: $stage" >&2; exit 4; }\n'
-        "moved=0\n"
-        'if [ -e "$name" ]; then\n'
-        '  mv "$name" "$prev"\n'
-        "  moved=1\n"
-        "fi\n"
-        'mv "$stage" "$name"\n'
-        'if [ "$moved" = 1 ]; then\n'
-        '  for d in "$name".prev-*; do\n'
-        '    [ "$d" = "$prev" ] || rm -rf -- "$d"\n'
-        "  done\n"
-        "fi\n"
-        'echo "%s moved=$moved prev=$prev"\n'
-    ) % (name, staging, prev, SWAPPED_MARK)
-
-
-def parse_swap_output(stdout):
-    """Return (moved: bool, prev_basename|None) from deploy_swap_cmd output."""
-    for line in (stdout or "").splitlines():
-        line = line.strip()
-        if line.startswith(SWAPPED_MARK):
-            moved = False
-            prev = None
-            for part in line[len(SWAPPED_MARK):].split():
-                if part.startswith("moved="):
-                    moved = part[len("moved="):] == "1"
-                elif part.startswith("prev="):
-                    prev = part[len("prev="):] or None
-            return moved, prev
-    return False, None
-
-
-def parse_prev_dirs(stdout, name):
-    """Prev dir basenames for name, oldest -> newest (timestamps sort)."""
-    pat = re.compile(r"^%s\.prev-[A-Za-z0-9_.-]+$" % re.escape(name))
-    found = []
-    for line in (stdout or "").splitlines():
-        base = os.path.basename(line.strip().rstrip("/"))
-        if base and pat.match(base) and base not in found:
-            found.append(base)
-    return sorted(found)
-
-
-def rollback_swap_cmd(name, prev_base, ts):
-    """Remote shell: restore prev_base -> live; current moved aside to .prev-<ts>."""
-    aside = deploy_prev_name(name, ts)
-    return (
-        "set -e\n"
-        'cd "$HOME/apps"\n'
-        'name="%s"\n'
-        'prev="%s"\n'
-        'aside="%s"\n'
-        '[ -d "$prev" ] || { echo "no previous version to roll back to" >&2; exit 3; }\n'
-        "moved=0\n"
-        'if [ -e "$name" ]; then mv "$name" "$aside"; moved=1; fi\n'
-        'mv "$prev" "$name"\n'
-        'for d in "$name".prev-*; do\n'
-        '  [ "$d" = "$aside" ] || rm -rf -- "$d"\n'
-        "done\n"
-        'echo "%s restored=$name aside=$aside moved=$moved"\n'
-    ) % (name, prev_base, aside, ROLLED_BACK_MARK)
-
-
-def rollback_plan(prev_rec, cur_rec, has_compose, name):
-    """Pure plan for restarting the restored previous version.
-
-    Uses the stored metadata of the previous deploy when present; otherwise
-    falls back to the current deploy record's port/container_port and the
-    restored dir's mode (compose file present -> compose).
-    Returns {"mode", "port", "cport", "image"} or raises PixelError.
-    """
-    prev_rec = prev_rec or {}
-    cur_rec = cur_rec or {}
-    mode = prev_rec.get("mode") or ("compose" if has_compose else "dockerfile")
-    port = prev_rec.get("port")
-    if port is None:
-        port = cur_rec.get("port")
-    cport = prev_rec.get("container_port")
-    if cport is None:
-        cport = cur_rec.get("container_port")
-    if port is None:
-        raise PixelError("rollback: no recorded port for %r — deploy metadata missing from state; rerun deploy" % name)
-    if mode != "compose" and cport is None:
-        raise PixelError("rollback: no recorded --container-port for %r — deploy metadata missing from state; rerun deploy" % name)
-    return {
-        "mode": mode,
-        "port": int(port),
-        "cport": None if cport is None else int(cport),
-        "image": prev_rec.get("image"),
-    }
-
-
-def rollback_restart_script(name, plan, has_env):
-    """Remote script that restarts the restored ~/apps/<name> directory."""
-    live = "$HOME/apps/%s" % name
-    if plan["mode"] == "compose":
-        return compose_up_script(compose_project(name), live)
-    image = plan.get("image")
-    if image:
-        return bare_docker_run_script(name, image, plan["port"], plan["cport"], has_env)
-    return bare_docker_script(name, "pixner/%s" % name, plan["port"], plan["cport"], has_env)
-
-
-def remove_script(name, mode):
-    """Remote shell for `pixner.py remove`: stop/remove containers only.
-
-    Parity with the old deploy "rollback" line: compose -> `docker compose
-    down`; bare Dockerfile -> `docker rm -f` + `docker rmi` of the app's
-    images. Directories (~/apps/<name>, .prev-*) and .env are left in place.
-    """
-    if mode == "compose":
-        project = compose_project(name)
-        return (
-            "set -e\n"
-            'if [ -d "$HOME/apps/%s" ]; then\n'
-            '  cd "$HOME/apps/%s"\n'
-            "  docker compose -p %s down\n"
-            "else\n"
-            '  ids="$(docker ps -aq --filter \'label=com.docker.compose.project=%s\' || true)"\n'
-            '  [ -z "$ids" ] || docker rm -f $ids\n'
-            "fi\n"
-        ) % (name, name, project, project)
-    return (
-        "set -e\n"
-        "docker rm -f %s >/dev/null 2>&1 || true\n"
-        "docker rmi -f $(docker images -q 'pixner/%s') >/dev/null 2>&1 || true\n"
-    ) % (name, name)
-
-
 def _validate_deploy_args(args):
     """Local-only validation (no device/ssh access), so bad input fails fast."""
     src = Path(os.path.expanduser(args.dir)).resolve()
@@ -3596,12 +2735,6 @@ def _validate_deploy_args(args):
     if not re.fullmatch(r"[a-z0-9][a-z0-9_.-]{0,40}", name):
         raise PixelError("deploy name %r invalid: use lowercase letters, digits, '_', '.', '-' (max 41 chars)" % name)
     return src, compose, check_files, port, cport, name
-
-
-def _validate_app_name(name):
-    if not name or not re.fullmatch(r"[a-z0-9][a-z0-9_.-]{0,40}", name):
-        raise PixelError("app name %r invalid: use lowercase letters, digits, '_', '.' or '-' (max 41 chars)" % name)
-    return name
 
 
 def _app_preflight(args, name, verb, rerun):

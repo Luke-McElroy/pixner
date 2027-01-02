@@ -48,13 +48,20 @@ import re
 import subprocess
 import sys
 import time
-import xml.etree.ElementTree as ET
 from datetime import datetime, timezone
 
 _SCRIPTS_DIR = os.path.dirname(os.path.abspath(__file__))
 if _SCRIPTS_DIR not in sys.path:
     sys.path.insert(0, _SCRIPTS_DIR)
 import pixner_common  # noqa: E402  (scripts/ must be on sys.path first)
+from pixner_app.domain.ui_xml import (  # noqa: E402
+    BOUNDS_RE,
+    _matches,
+    _parse_bounds,
+    find_nodes,
+    iter_nodes,
+    node_center,
+)
 
 DUMP_DIR = "/data/local/tmp"
 DUMP_PREFIX = "pixner-ui-"
@@ -62,12 +69,7 @@ ADB_TIMEOUT = 20
 PRIVATE_DIR_MODE = pixner_common.PRIVATE_DIR_MODE
 PRIVATE_FILE_MODE = pixner_common.PRIVATE_FILE_MODE
 DUMP_TIMEOUT = 45
-KNOWN_ADB_LOCATIONS = pixner_common.KNOWN_ADB_LOCATIONS
-BOUNDS_RE = re.compile(r"\[(-?\d+),(-?\d+)\]\[(-?\d+),(-?\d+)\]")
-
-
-class UiTapError(Exception):
-    """A problem talking to adb/uiautomator that the caller must know about."""
+UiTapError = pixner_common.UiTapError
 
 
 # --------------------------------------------------------------------------
@@ -110,24 +112,8 @@ def state_dir():
     return str(pixner_common.state_dir())
 
 
-def _chmod_best_effort(path, mode):
-    try:
-        os.chmod(path, mode)
-    except OSError:
-        pass
-
-
-def harden_state_tree(root=None):
-    """One-time correction of an existing state tree: dirs 0700, files 0600."""
-    base = os.path.abspath(os.path.expanduser(root if root is not None else state_dir()))
-    if not os.path.isdir(base):
-        return
-    _chmod_best_effort(base, PRIVATE_DIR_MODE)
-    for dirpath, dirnames, filenames in os.walk(base):
-        for name in dirnames:
-            _chmod_best_effort(os.path.join(dirpath, name), PRIVATE_DIR_MODE)
-        for name in filenames:
-            _chmod_best_effort(os.path.join(dirpath, name), PRIVATE_FILE_MODE)
+_chmod_best_effort = pixner_common._chmod_best_effort
+harden_state_tree = pixner_common.harden_state_tree
 
 
 def save_failure(content):
@@ -201,68 +187,6 @@ def dump_ui(adb, user=None):
             run_adb(adb, ["shell", "rm", "-f", device_path], timeout=ADB_TIMEOUT)
         except Exception:
             pass
-
-
-def _parse_bounds(text):
-    match = BOUNDS_RE.search(text or "")
-    if not match:
-        return None
-    return tuple(int(v) for v in match.groups())
-
-
-def node_center(bounds):
-    """Centre point of an (x1, y1, x2, y2) bounds tuple."""
-    x1, y1, x2, y2 = bounds
-    return ((x1 + x2) // 2, (y1 + y2) // 2)
-
-
-def iter_nodes(xml_text):
-    """Yield every <node> with usable bounds as a dict."""
-    try:
-        root = ET.fromstring(xml_text)
-    except ET.ParseError as exc:
-        raise UiTapError("could not parse the UI dump XML: %s" % exc)
-    for elem in root.iter():
-        tag = elem.tag.rsplit("}", 1)[-1]
-        if tag != "node":
-            continue
-        attrs = elem.attrib
-        bounds = _parse_bounds(attrs.get("bounds", ""))
-        if bounds is None:
-            continue
-        yield {
-            "text": attrs.get("text", "") or "",
-            "content-desc": attrs.get("content-desc", "") or "",
-            "resource-id": attrs.get("resource-id", "") or "",
-            "bounds": bounds,
-        }
-
-
-def _matches(node, text, contains, resource_id, content_desc):
-    if text is not None and node["text"] != text:
-        return False
-    if contains is not None:
-        if contains not in node["text"] and contains not in node["content-desc"]:
-            return False
-    if resource_id is not None:
-        rid = node["resource-id"]
-        if rid != resource_id:
-            if ":" in resource_id:
-                return False
-            if not (rid.endswith(":" + resource_id) or rid.endswith("/" + resource_id)):
-                return False
-    if content_desc is not None and node["content-desc"] != content_desc:
-        return False
-    return True
-
-
-def find_nodes(xml_text, text=None, contains=None, resource_id=None, content_desc=None):
-    """Return matching nodes as dicts {text, content-desc, resource-id, bounds}."""
-    return [
-        node
-        for node in iter_nodes(xml_text)
-        if _matches(node, text, contains, resource_id, content_desc)
-    ]
 
 
 # --------------------------------------------------------------------------

@@ -51,13 +51,6 @@ FOOTER = "↑/↓ move · Enter select · q quit · r refresh status"
 MIN_ROWS = 18
 MIN_COLS = 54
 
-# Any 16-char alphanumeric token bounded by non-alphanumerics is treated as
-# serial-shaped and redacted. Deliberately broad: it is better to hide a
-# container name or hash than to ever draw a device serial. Shared with the
-# other host scripts via pixner_common (single source of truth).
-SERIAL_TOKEN_RE = pixner_common.SERIAL_TOKEN_RE
-REDACTED = pixner_common.REDACTED
-
 # Plain-language meaning of the orchestrator's exit codes; the numeric code is
 # always shown alongside the words.
 EXIT_WORDS = {
@@ -116,7 +109,12 @@ UNKNOWN_INFO = {
 
 
 def redact_serials(text) -> str:
-    """Replace anything that looks like a device serial with [redacted]."""
+    """Replace anything that looks like a device serial with [redacted].
+
+    Serial-token redaction (pattern + replacement) is shared via pixner_common
+    (pixner_app.connect); deliberately broad: better to hide a container name
+    or hash than to ever draw a device serial.
+    """
     return pixner_common.redact_serials(text)
 
 
