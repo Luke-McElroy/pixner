@@ -63,6 +63,18 @@ from unittest import mock
 ROOT = Path(__file__).resolve().parents[1]
 SCRIPTS = ROOT / "scripts"
 
+if str(SCRIPTS) not in sys.path:
+    sys.path.insert(0, str(SCRIPTS))
+from pixner_app.application import deploy as _app_deploy
+from pixner_app.application import device as _app_device
+from pixner_app.application import setup as _app_setup
+from pixner_app.application import terminal_ui as _app_terminal_ui
+from pixner_app.infrastructure import adb as _infra_adb
+from pixner_app.infrastructure import process as _infra_process
+from pixner_app.infrastructure import ssh as _infra_ssh
+from pixner_app.infrastructure import state as _infra_state
+from pixner_app.infrastructure import ui as _infra_ui
+
 
 def _load(path: Path, name: str):
     spec = importlib.util.spec_from_file_location(name, path)
@@ -227,12 +239,12 @@ class TestFastDoctor(unittest.TestCase):
             with mock.patch.dict(os.environ, env), \
                  contextlib.redirect_stdout(buf), contextlib.redirect_stderr(io.StringIO()):
                 if find_side_effect is not None:
-                    find = mock.patch.object(p, "find_adb", side_effect=find_side_effect)
+                    find = mock.patch.object(_infra_adb, "find_adb", side_effect=find_side_effect)
                 else:
-                    find = mock.patch.object(p, "find_adb", return_value="/tmp/fake-adb")
+                    find = mock.patch.object(_infra_adb, "find_adb", return_value="/tmp/fake-adb")
                 with find, \
-                     mock.patch.object(p, "Adb", side_effect=(adb_cls or _FakeDoctorAdb)), \
-                     mock.patch.object(p, "run_cmd", return_value=_ns(0, "Android Debug Bridge version 1.0.41\n")):
+                     mock.patch.object(_infra_adb, "Adb", side_effect=(adb_cls or _FakeDoctorAdb)), \
+                     mock.patch.object(_infra_process, "run_cmd", return_value=_ns(0, "Android Debug Bridge version 1.0.41\n")):
                     rc = p.cmd_doctor(args)
         return rc, buf.getvalue()
 
@@ -260,12 +272,12 @@ class TestFastDoctor(unittest.TestCase):
             env = {"PIXNER_STATE_DIR": str(Path(tmp) / "state")}
             with mock.patch.dict(os.environ, env), \
                  contextlib.redirect_stdout(buf), contextlib.redirect_stderr(io.StringIO()), \
-                 mock.patch.object(p, "find_adb", return_value="/tmp/fake-adb"), \
-                 mock.patch.object(p, "Adb", side_effect=lambda path: adb), \
-                 mock.patch.object(p, "run_cmd", return_value=_ns(0, "Android Debug Bridge version 1.0.41\n")), \
-                 mock.patch.object(p, "ssh_probe", side_effect=boom), \
-                 mock.patch.object(p, "fetch_users", side_effect=boom), \
-                 mock.patch.object(p, "dumpsys_pkg_user", side_effect=boom):
+                 mock.patch.object(_infra_adb, "find_adb", return_value="/tmp/fake-adb"), \
+                 mock.patch.object(_infra_adb, "Adb", side_effect=lambda path: adb), \
+                 mock.patch.object(_infra_process, "run_cmd", return_value=_ns(0, "Android Debug Bridge version 1.0.41\n")), \
+                 mock.patch.object(_infra_ssh, "ssh_probe", side_effect=boom), \
+                 mock.patch.object(_app_device, "fetch_users", side_effect=boom), \
+                 mock.patch.object(_app_device, "dumpsys_pkg_user", side_effect=boom):
                 rc = p.cmd_doctor(SimpleNamespace(out=None, fast=True))
         self.assertEqual(rc, 0)
         text = buf.getvalue()
@@ -483,15 +495,15 @@ class TestDeployStaging(unittest.TestCase):
         state = dict(state or {})
         logs = []
         out = io.StringIO()
-        with mock.patch.object(p, "_app_preflight", return_value=("/tmp/key", state, "guest", 10, adb)), \
-             mock.patch.object(p, "load_state", side_effect=lambda: state), \
-             mock.patch.object(p, "save_state", side_effect=fake_save), \
-             mock.patch.object(p, "ssh_exec", side_effect=harness.ssh_exec), \
-             mock.patch.object(p, "ssh_stream_file", side_effect=harness.ssh_stream_file), \
-             mock.patch.object(p, "scp_to", side_effect=harness.scp_to), \
-             mock.patch.object(p, "remote_long_run", side_effect=harness.remote_long_run), \
-             mock.patch.object(p, "_in_vm_http", return_value="200"), \
-             mock.patch.object(p, "_host_http", return_value="200"), \
+        with mock.patch.object(_app_deploy, "_app_preflight", return_value=("/tmp/key", state, "guest", 10, adb)), \
+             mock.patch.object(_infra_state, "load_state", side_effect=lambda: state), \
+             mock.patch.object(_infra_state, "save_state", side_effect=fake_save), \
+             mock.patch.object(_infra_ssh, "ssh_exec", side_effect=harness.ssh_exec), \
+             mock.patch.object(_infra_ssh, "ssh_stream_file", side_effect=harness.ssh_stream_file), \
+             mock.patch.object(_infra_ssh, "scp_to", side_effect=harness.scp_to), \
+             mock.patch.object(_infra_ssh, "remote_long_run", side_effect=harness.remote_long_run), \
+             mock.patch.object(_app_deploy, "_in_vm_http", return_value="200"), \
+             mock.patch.object(_app_deploy, "_host_http", return_value="200"), \
              mock.patch.object(p, "log", side_effect=lambda msg: logs.append(str(msg))), \
              contextlib.redirect_stdout(out):
             rc = p._deploy_locked(args)
@@ -741,12 +753,12 @@ class TestRollback(unittest.TestCase):
             clock["t"] += 10.0
             return clock["t"]
 
-        with mock.patch.object(p, "_app_preflight", return_value=("/tmp/key", state, "guest", 10, adb)), \
-             mock.patch.object(p, "load_state", side_effect=lambda: state), \
-             mock.patch.object(p, "save_state", side_effect=fake_save), \
-             mock.patch.object(p, "ssh_exec", side_effect=harness.ssh_exec), \
-             mock.patch.object(p, "remote_long_run", side_effect=harness.remote_long_run), \
-             mock.patch.object(p, "_in_vm_http", return_value=in_vm), \
+        with mock.patch.object(_app_deploy, "_app_preflight", return_value=("/tmp/key", state, "guest", 10, adb)), \
+             mock.patch.object(_infra_state, "load_state", side_effect=lambda: state), \
+             mock.patch.object(_infra_state, "save_state", side_effect=fake_save), \
+             mock.patch.object(_infra_ssh, "ssh_exec", side_effect=harness.ssh_exec), \
+             mock.patch.object(_infra_ssh, "remote_long_run", side_effect=harness.remote_long_run), \
+             mock.patch.object(_app_deploy, "_in_vm_http", return_value=in_vm), \
              mock.patch.object(p.time, "sleep", lambda s: None), \
              mock.patch.object(p.time, "time", side_effect=fake_time), \
              mock.patch.object(p, "log", side_effect=lambda msg: logs.append(str(msg))), \
@@ -894,8 +906,8 @@ class TestRemove(unittest.TestCase):
 
         out = io.StringIO()
         logs = []
-        with mock.patch.object(p, "_app_preflight", return_value=("/tmp/key", dict(state), "guest", 10, adb)), \
-             mock.patch.object(p, "ssh_exec", side_effect=fake_exec), \
+        with mock.patch.object(_app_deploy, "_app_preflight", return_value=("/tmp/key", dict(state), "guest", 10, adb)), \
+             mock.patch.object(_infra_ssh, "ssh_exec", side_effect=fake_exec), \
              mock.patch.object(p, "log", side_effect=lambda msg: logs.append(str(msg))), \
              contextlib.redirect_stdout(out):
             rc = p._remove_locked(args)

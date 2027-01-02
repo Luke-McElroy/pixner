@@ -39,6 +39,15 @@ SSHD_EXPECTED = (
 SERVICE_UNITS = ("ssh", "docker")
 
 
+TERMINAL_PKG = "com.android.virtualization.terminal"
+DEFAULT_ACTIVITY = TERMINAL_PKG + "/.new2.ui.MainActivity"
+
+PERSISTENCE_SERVICES_CMD = (
+    'for u in ssh docker; do printf "PIXNER[%s] enabled=%s active=%s\\n" "$u" '
+    '"$(systemctl is-enabled $u 2>&1)" "$(systemctl is-active $u 2>&1)"; done'
+)
+
+
 def classify_ephemeral_text(text):
     """Return True / False / None (unknown) from explicit ephemeral markers."""
     if not text:

@@ -24,6 +24,18 @@ from unittest import mock
 ROOT = Path(__file__).resolve().parents[1]
 SCRIPTS = ROOT / "scripts"
 
+if str(SCRIPTS) not in sys.path:
+    sys.path.insert(0, str(SCRIPTS))
+from pixner_app.application import deploy as _app_deploy
+from pixner_app.application import device as _app_device
+from pixner_app.application import setup as _app_setup
+from pixner_app.application import terminal_ui as _app_terminal_ui
+from pixner_app.infrastructure import adb as _infra_adb
+from pixner_app.infrastructure import process as _infra_process
+from pixner_app.infrastructure import ssh as _infra_ssh
+from pixner_app.infrastructure import state as _infra_state
+from pixner_app.infrastructure import ui as _infra_ui
+
 
 def _load(path: Path, name: str):
     spec = importlib.util.spec_from_file_location(name, path)
@@ -119,7 +131,7 @@ class TestRemoteLock(unittest.TestCase):
     def test_lock_free_launches_once(self):
         p = self.pixner
         fake = FakeRemote(exit_after=1, rc=0)
-        with mock.patch.object(p, "ssh_exec", fake):
+        with mock.patch.object(_infra_ssh, "ssh_exec", fake):
             res = p.remote_long_run("/tmp/key", "docker-install", "echo hi", timeout=2, poll=0.01)
         self.assertEqual(fake.launched_jobs, 1)
         self.assertEqual(res["rc"], 0)
@@ -136,7 +148,7 @@ class TestRemoteLock(unittest.TestCase):
         p = self.pixner
         existing = "/home/droid/.pixner/runs/docker-install-old"
         fake = FakeRemote(locked_dir=existing, exit_after=None)
-        with mock.patch.object(p, "ssh_exec", fake):
+        with mock.patch.object(_infra_ssh, "ssh_exec", fake):
             res = p.remote_long_run("/tmp/key", "docker-install", "echo hi", timeout=0.15, poll=0.02)
         self.assertEqual(fake.launched_jobs, 0)
         self.assertEqual(fake.launch_probes, 1)
@@ -151,7 +163,7 @@ class TestRemoteLock(unittest.TestCase):
         p = self.pixner
         existing = "/home/droid/.pixner/runs/docker-install-old"
         fake = FakeRemote(locked_dir=existing, exit_after=2, rc=0)
-        with mock.patch.object(p, "ssh_exec", fake):
+        with mock.patch.object(_infra_ssh, "ssh_exec", fake):
             res = p.remote_long_run("/tmp/key", "docker-install", "echo hi", timeout=2, poll=0.01)
         self.assertEqual(fake.launched_jobs, 0)
         self.assertEqual(res["rc"], 0)
@@ -161,14 +173,14 @@ class TestRemoteLock(unittest.TestCase):
     def test_timeout_leftover_detected_on_rerun(self):
         p = self.pixner
         first = FakeRemote(exit_after=None)
-        with mock.patch.object(p, "ssh_exec", first):
+        with mock.patch.object(_infra_ssh, "ssh_exec", first):
             res1 = p.remote_long_run("/tmp/key", "docker-install", "echo hi", timeout=0.12, poll=0.02)
         self.assertTrue(res1["timed_out"])
         self.assertFalse(res1["already_running"])
         self.assertEqual(first.launched_jobs, 1)
         leftover = "/home/droid/.pixner/runs/docker-install-timed-out"
         second = FakeRemote(locked_dir=leftover, exit_after=1, rc=0)
-        with mock.patch.object(p, "ssh_exec", second):
+        with mock.patch.object(_infra_ssh, "ssh_exec", second):
             res2 = p.remote_long_run("/tmp/key", "docker-install", "echo hi", timeout=2, poll=0.01)
         self.assertEqual(second.launched_jobs, 0)
         self.assertTrue(res2["already_running"])
@@ -191,7 +203,7 @@ class TestRemoteLock(unittest.TestCase):
         clock = Clock()
         fake = FakeRemote(exit_after=76, rc=0)
         calls = []
-        with mock.patch.object(p, "ssh_exec", fake), \
+        with mock.patch.object(_infra_ssh, "ssh_exec", fake), \
              mock.patch.object(p.time, "time", clock.time), \
              mock.patch.object(p.time, "sleep", clock.sleep):
             res = p.remote_long_run(
@@ -277,13 +289,13 @@ class TestTimeoutMessages(unittest.TestCase):
         p = self.pixner
         ctx = _guest_ctx(p)
         res = {"rc": None, "log": "", "timed_out": True, "already_running": False, "message": None}
-        with mock.patch.object(p, "resolve_key_path", return_value="/tmp/key"), \
+        with mock.patch.object(_infra_ssh, "resolve_key_path", return_value="/tmp/key"), \
              mock.patch.object(p.os.path, "isfile", return_value=True), \
-             mock.patch.object(p, "require_foreground_user", return_value=(True, "ok")), \
-             mock.patch.object(p, "ssh_probe", return_value=(True, "ssh ok")), \
-             mock.patch.object(p, "vm_ram_ok", return_value=(True, "VM RAM total 3875 MB (>= 3000 MB required)")), \
-             mock.patch.object(p, "scp_to", return_value=True), \
-             mock.patch.object(p, "remote_long_run", return_value=res):
+             mock.patch.object(_app_device, "require_foreground_user", return_value=(True, "ok")), \
+             mock.patch.object(_infra_ssh, "ssh_probe", return_value=(True, "ssh ok")), \
+             mock.patch.object(_app_setup, "vm_ram_ok", return_value=(True, "VM RAM total 3875 MB (>= 3000 MB required)")), \
+             mock.patch.object(_infra_ssh, "scp_to", return_value=True), \
+             mock.patch.object(_infra_ssh, "remote_long_run", return_value=res):
             with self.assertRaises(p.PixelError) as cm:
                 p.run_vm_bootstrap(ctx)
         msg = str(cm.exception)
@@ -296,11 +308,11 @@ class TestTimeoutMessages(unittest.TestCase):
         p = self.pixner
         ctx = _guest_ctx(p)
         base = dict(rc=None, log="", timed_out=True, already_running=False, message=None)
-        with mock.patch.object(p, "resolve_key_path", return_value="/tmp/key"), \
-             mock.patch.object(p, "require_foreground_user", return_value=(True, "ok")), \
-             mock.patch.object(p, "ssh_probe", return_value=(True, "ssh ok")), \
-             mock.patch.object(p, "scp_to", return_value=True), \
-             mock.patch.object(p, "remote_long_run", return_value=dict(base)):
+        with mock.patch.object(_infra_ssh, "resolve_key_path", return_value="/tmp/key"), \
+             mock.patch.object(_app_device, "require_foreground_user", return_value=(True, "ok")), \
+             mock.patch.object(_infra_ssh, "ssh_probe", return_value=(True, "ssh ok")), \
+             mock.patch.object(_infra_ssh, "scp_to", return_value=True), \
+             mock.patch.object(_infra_ssh, "remote_long_run", return_value=dict(base)):
             with self.assertRaises(p.PixelError) as cm:
                 p.run_docker(ctx)
         msg = str(cm.exception)
@@ -309,11 +321,11 @@ class TestTimeoutMessages(unittest.TestCase):
         self.assertIn("/tmp/key", msg)
 
         ok_res = dict(base, rc=0, log="DOCKER_KERNEL_OK", timed_out=False)
-        with mock.patch.object(p, "resolve_key_path", return_value="/tmp/key"), \
-             mock.patch.object(p, "require_foreground_user", return_value=(True, "ok")), \
-             mock.patch.object(p, "ssh_probe", return_value=(True, "ssh ok")), \
-             mock.patch.object(p, "scp_to", return_value=True), \
-             mock.patch.object(p, "remote_long_run", side_effect=[ok_res, dict(base)]):
+        with mock.patch.object(_infra_ssh, "resolve_key_path", return_value="/tmp/key"), \
+             mock.patch.object(_app_device, "require_foreground_user", return_value=(True, "ok")), \
+             mock.patch.object(_infra_ssh, "ssh_probe", return_value=(True, "ssh ok")), \
+             mock.patch.object(_infra_ssh, "scp_to", return_value=True), \
+             mock.patch.object(_infra_ssh, "remote_long_run", side_effect=[ok_res, dict(base)]):
             with self.assertRaises(p.PixelError) as cm:
                 p.run_docker(ctx)
         msg = str(cm.exception)
@@ -376,13 +388,13 @@ class TestPersistence(unittest.TestCase):
                 return _ns(0, services, "")
             return _ns(0, "", "")
 
-        with mock.patch.object(p, "resolve_key_path", return_value="/tmp/key"), \
+        with mock.patch.object(_infra_ssh, "resolve_key_path", return_value="/tmp/key"), \
              mock.patch.object(p.os.path, "isfile", return_value=True), \
-             mock.patch.object(p, "forward_present", return_value=True), \
-             mock.patch.object(p, "ssh_probe", return_value=(probe_ok, "ssh ok" if probe_ok else "ssh failed")), \
-             mock.patch.object(p, "vm_ram_ok", return_value=(
+             mock.patch.object(_infra_adb, "forward_present", return_value=True), \
+             mock.patch.object(_infra_ssh, "ssh_probe", return_value=(probe_ok, "ssh ok" if probe_ok else "ssh failed")), \
+             mock.patch.object(_app_setup, "vm_ram_ok", return_value=(
                  ram_ok, "VM RAM total 3875 MB (>= 3000 MB required)" if ram_ok else "VM RAM total 959 MB is below 3000 MB")), \
-             mock.patch.object(p, "ssh_exec", fake_exec):
+             mock.patch.object(_infra_ssh, "ssh_exec", fake_exec):
             return p.check_persistence(ctx)
 
     def test_check_persistence_matrix(self):
@@ -478,9 +490,9 @@ class TestSentinelAndSkipUi(unittest.TestCase):
             key = os.path.join(tmp, "id_ed25519_pixner")
             Path(key).write_text("fake", encoding="utf-8")
             Path(key + ".pub").write_text("ssh-ed25519 AAAA test\n", encoding="utf-8")
-            with mock.patch.object(p, "ui_find", side_effect=fake_ui_find), \
-                 mock.patch.object(p, "run_cmd", side_effect=fake_run_cmd), \
-                 mock.patch.object(p, "keyboard_up", return_value=True), \
+            with mock.patch.object(_infra_ui, "ui_find", side_effect=fake_ui_find), \
+                 mock.patch.object(_infra_process, "run_cmd", side_effect=fake_run_cmd), \
+                 mock.patch.object(_infra_ui, "keyboard_up", return_value=True), \
                  mock.patch.object(p.time, "sleep", lambda s: None):
                 remaining = p._typed_bootstrap(ctx, key, 10)
         self.assertIsNotNone(remaining)
@@ -501,21 +513,21 @@ class TestSentinelAndSkipUi(unittest.TestCase):
             key = os.path.join(tmp, "id_ed25519_pixner")
             Path(key).write_text("fake", encoding="utf-8")
             Path(key + ".pub").write_text("ssh-ed25519 AAAA test\n", encoding="utf-8")
-            with mock.patch.object(p, "resolve_key_path", return_value=key), \
-                 mock.patch.object(p, "require_foreground_user", return_value=(True, "ok")), \
-                 mock.patch.object(p, "ssh_probe", return_value=(False, "ssh failed")), \
-                 mock.patch.object(p, "ui_find", side_effect=boom), \
-                 mock.patch.object(p, "uitap_run", side_effect=boom), \
-                 mock.patch.object(p, "ui_tap", side_effect=boom), \
-                 mock.patch.object(p, "run_cmd", side_effect=boom), \
-                 mock.patch.object(p, "keyboard_up", side_effect=boom):
+            with mock.patch.object(_infra_ssh, "resolve_key_path", return_value=key), \
+                 mock.patch.object(_app_device, "require_foreground_user", return_value=(True, "ok")), \
+                 mock.patch.object(_infra_ssh, "ssh_probe", return_value=(False, "ssh failed")), \
+                 mock.patch.object(_infra_ui, "ui_find", side_effect=boom), \
+                 mock.patch.object(_infra_ui, "uitap_run", side_effect=boom), \
+                 mock.patch.object(_infra_ui, "ui_tap", side_effect=boom), \
+                 mock.patch.object(_infra_process, "run_cmd", side_effect=boom), \
+                 mock.patch.object(_infra_ui, "keyboard_up", side_effect=boom):
                 outcome = p.run_vm_bootstrap(ctx)
         self.assertEqual(outcome[0], "manual")
         joined = " ".join(outcome[2])
         self.assertIn("sudo apt-get update", joined)
         self.assertIn("--skip-ui", outcome[1] + " " + p.rerun_command_for(ctx.state, skip_ui=True) or "")
         # direct helper is gated too
-        with mock.patch.object(p, "ui_find", side_effect=boom):
+        with mock.patch.object(_infra_ui, "ui_find", side_effect=boom):
             lines = p._typed_bootstrap(ctx, key, 10)
         self.assertTrue(any("sudo apt-get update" in line for line in lines))
 
@@ -536,7 +548,7 @@ class TestHostKeyAndKeyResolution(unittest.TestCase):
             calls.append(list(argv))
             return _ns(255, "", "REMOTE HOST IDENTIFICATION HAS CHANGED!\nHost key verification failed.")
 
-        with mock.patch.object(p, "run_cmd", side_effect=fake_run_cmd):
+        with mock.patch.object(_infra_process, "run_cmd", side_effect=fake_run_cmd):
             with self.assertRaises(p.PixelError) as cm:
                 p.ssh_exec("/tmp/key", "id -un")
         msg = str(cm.exception)
@@ -579,10 +591,10 @@ class TestHostKeyAndKeyResolution(unittest.TestCase):
 
         args = SimpleNamespace(profile=None, guest_id=None)
         state = {"profile_mode": "guest", "guest_id": 10, "key_path": "/tmp/statekey"}
-        with mock.patch.object(p, "load_state", return_value=state), \
-             mock.patch.object(p, "find_adb", return_value="/tmp/adb"), \
-             mock.patch.object(p, "run_cmd", side_effect=fake_run_cmd), \
-             mock.patch.object(p, "state_dir", return_value=Path("/tmp/pixner-test-state")), \
+        with mock.patch.object(_infra_state, "load_state", return_value=state), \
+             mock.patch.object(_infra_adb, "find_adb", return_value="/tmp/adb"), \
+             mock.patch.object(_infra_process, "run_cmd", side_effect=fake_run_cmd), \
+             mock.patch.object(_infra_state, "state_dir", return_value=Path("/tmp/pixner-test-state")), \
              mock.patch.object(p.log, "open", lambda path: None), \
              mock.patch.object(p.log, "close", lambda: None), \
              mock.patch.dict(os.environ, {"SSH_KEY": ""}, clear=False):
@@ -625,7 +637,7 @@ class TestWaitingFraming(unittest.TestCase):
         ctx = _guest_ctx(p, non_interactive=True)
         unresolved = set()
         out, err = io.StringIO(), io.StringIO()
-        with mock.patch.object(p, "save_state"), \
+        with mock.patch.object(_infra_state, "save_state"), \
              contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
             p.apply_outcome(
                 ctx, "terminal-first-launch",
@@ -646,7 +658,7 @@ class TestWaitingFraming(unittest.TestCase):
         p = self.pixner
         ctx = _guest_ctx(p, non_interactive=False)
         unresolved = set()
-        with mock.patch.object(p, "save_state"), \
+        with mock.patch.object(_infra_state, "save_state"), \
              mock.patch.dict(p.PHASE_SPECS["terminal-first-launch"], {"check": lambda ctx: (True, "prompt ok")}), \
              mock.patch("builtins.input", side_effect=[""]), \
              contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
@@ -656,7 +668,7 @@ class TestWaitingFraming(unittest.TestCase):
 
         ctx2 = _guest_ctx(p, non_interactive=False)
         unresolved2 = set()
-        with mock.patch.object(p, "save_state"), \
+        with mock.patch.object(_infra_state, "save_state"), \
              mock.patch("builtins.input", side_effect=KeyboardInterrupt), \
              contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
             p.apply_outcome(ctx2, "terminal-first-launch", ("waiting", "waiting for image", ["s"]), unresolved2)

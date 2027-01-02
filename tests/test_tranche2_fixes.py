@@ -26,6 +26,18 @@ from unittest import mock
 ROOT = Path(__file__).resolve().parents[1]
 SCRIPTS = ROOT / "scripts"
 
+if str(SCRIPTS) not in sys.path:
+    sys.path.insert(0, str(SCRIPTS))
+from pixner_app.application import deploy as _app_deploy
+from pixner_app.application import device as _app_device
+from pixner_app.application import setup as _app_setup
+from pixner_app.application import terminal_ui as _app_terminal_ui
+from pixner_app.infrastructure import adb as _infra_adb
+from pixner_app.infrastructure import process as _infra_process
+from pixner_app.infrastructure import ssh as _infra_ssh
+from pixner_app.infrastructure import state as _infra_state
+from pixner_app.infrastructure import ui as _infra_ui
+
 
 def _load(path: Path, name: str):
     spec = importlib.util.spec_from_file_location(name, path)
@@ -89,7 +101,7 @@ class TestRamGate(unittest.TestCase):
 
     def _ram(self, total):
         out = "Mem: %d 100 900\n" % total
-        with mock.patch.object(self.pixner, "ssh_exec",
+        with mock.patch.object(_infra_ssh, "ssh_exec",
                                return_value=SimpleNamespace(returncode=0, stdout=out, stderr="")):
             return self.pixner.vm_ram_ok("/tmp/key")
 
@@ -104,12 +116,12 @@ class TestRamGate(unittest.TestCase):
     def test_run_vm_bootstrap_blocks_docker_path_when_ram_low(self):
         p = self.pixner
         ctx = _guest_ctx(p, cur=10, gid=10)
-        with mock.patch.object(p, "resolve_key_path", return_value="/tmp/fakekey"), \
+        with mock.patch.object(_infra_ssh, "resolve_key_path", return_value="/tmp/fakekey"), \
              mock.patch.object(p.os.path, "isfile", return_value=True), \
-             mock.patch.object(p, "ssh_probe", return_value=(True, "ssh ok")), \
-             mock.patch.object(p, "vm_ram_ok", return_value=(False, "VM RAM total 959 MB is below 3000 MB")), \
-             mock.patch.object(p, "_bootstrap_remote") as bootstrap, \
-             mock.patch.object(p, "_ensure_keyonly") as keyonly:
+             mock.patch.object(_infra_ssh, "ssh_probe", return_value=(True, "ssh ok")), \
+             mock.patch.object(_app_setup, "vm_ram_ok", return_value=(False, "VM RAM total 959 MB is below 3000 MB")), \
+             mock.patch.object(_app_setup, "_bootstrap_remote") as bootstrap, \
+             mock.patch.object(_app_setup, "_ensure_keyonly") as keyonly:
             outcome = p.run_vm_bootstrap(ctx)
         self.assertEqual(outcome[0], "manual")
         self.assertIn("959", outcome[1])
@@ -122,13 +134,13 @@ class TestRamGate(unittest.TestCase):
     def test_run_vm_bootstrap_proceeds_when_ram_ok(self):
         p = self.pixner
         ctx = _guest_ctx(p, cur=10, gid=10)
-        with mock.patch.object(p, "resolve_key_path", return_value="/tmp/fakekey"), \
+        with mock.patch.object(_infra_ssh, "resolve_key_path", return_value="/tmp/fakekey"), \
              mock.patch.object(p.os.path, "isfile", return_value=True), \
-             mock.patch.object(p, "ssh_probe", return_value=(True, "ssh ok")), \
-             mock.patch.object(p, "vm_ram_ok", return_value=(True, "VM RAM total 3875 MB")), \
-             mock.patch.object(p, "_bootstrap_remote") as bootstrap, \
-             mock.patch.object(p, "_ensure_keyonly"), \
-             mock.patch.object(p, "check_vm_bootstrap", return_value=(True, "ssh ok")):
+             mock.patch.object(_infra_ssh, "ssh_probe", return_value=(True, "ssh ok")), \
+             mock.patch.object(_app_setup, "vm_ram_ok", return_value=(True, "VM RAM total 3875 MB")), \
+             mock.patch.object(_app_setup, "_bootstrap_remote") as bootstrap, \
+             mock.patch.object(_app_setup, "_ensure_keyonly"), \
+             mock.patch.object(_app_setup, "check_vm_bootstrap", return_value=(True, "ssh ok")):
             outcome = p.run_vm_bootstrap(ctx)
         self.assertEqual(outcome[0], "done")
         bootstrap.assert_called_once()
@@ -151,11 +163,11 @@ class TestProfileBoundSsh(unittest.TestCase):
         p = self.pixner
         ctx = _guest_ctx(p, cur=0, gid=10)
         ctx.adb.forward_calls = []
-        with mock.patch.object(p, "resolve_key_path", return_value="/tmp/fakekey"), \
+        with mock.patch.object(_infra_ssh, "resolve_key_path", return_value="/tmp/fakekey"), \
              mock.patch.object(p.os.path, "isfile", return_value=True), \
-             mock.patch.object(p, "ssh_probe", side_effect=AssertionError("ssh_probe called")), \
-             mock.patch.object(p, "scp_to", side_effect=AssertionError("scp called")), \
-             mock.patch.object(p, "_typed_bootstrap", side_effect=AssertionError("typed bootstrap called")):
+             mock.patch.object(_infra_ssh, "ssh_probe", side_effect=AssertionError("ssh_probe called")), \
+             mock.patch.object(_infra_ssh, "scp_to", side_effect=AssertionError("scp called")), \
+             mock.patch.object(_app_setup, "_typed_bootstrap", side_effect=AssertionError("typed bootstrap called")):
             outcome = p.run_vm_bootstrap(ctx)
         self.assertEqual(outcome[0], "manual")
         self.assertEqual(ctx.adb.forward_calls, [])
@@ -167,10 +179,10 @@ class TestProfileBoundSsh(unittest.TestCase):
         p = self.pixner
         ctx = _guest_ctx(p, cur=0, gid=10)
         ctx.adb.forward_calls = []
-        with mock.patch.object(p, "resolve_key_path", return_value="/tmp/fakekey"), \
-             mock.patch.object(p, "ssh_probe", side_effect=AssertionError("ssh called")), \
-             mock.patch.object(p, "scp_to", side_effect=AssertionError("scp called")), \
-             mock.patch.object(p, "ssh_exec", side_effect=AssertionError("ssh_exec called")):
+        with mock.patch.object(_infra_ssh, "resolve_key_path", return_value="/tmp/fakekey"), \
+             mock.patch.object(_infra_ssh, "ssh_probe", side_effect=AssertionError("ssh called")), \
+             mock.patch.object(_infra_ssh, "scp_to", side_effect=AssertionError("scp called")), \
+             mock.patch.object(_infra_ssh, "ssh_exec", side_effect=AssertionError("ssh_exec called")):
             outcome = p.run_docker(ctx)
         self.assertEqual(outcome[0], "manual")
         self.assertEqual(ctx.adb.forward_calls, [])
@@ -178,8 +190,8 @@ class TestProfileBoundSsh(unittest.TestCase):
     def test_verify_mismatch_makes_no_verify_sh_or_ssh(self):
         p = self.pixner
         ctx = _guest_ctx(p, cur=0, gid=10)
-        with mock.patch.object(p, "resolve_key_path", return_value="/tmp/fakekey"), \
-             mock.patch.object(p, "run_cmd", side_effect=AssertionError("run_cmd called")):
+        with mock.patch.object(_infra_ssh, "resolve_key_path", return_value="/tmp/fakekey"), \
+             mock.patch.object(_infra_process, "run_cmd", side_effect=AssertionError("run_cmd called")):
             outcome = p.run_verify(ctx)
         self.assertEqual(outcome[0], "manual")
         self.assertIn("Guest profile", " ".join(outcome[2]))
@@ -488,14 +500,14 @@ class TestSettingsVerification(unittest.TestCase):
         p = self.pixner
         ctx = _guest_ctx(p, cur=10, gid=10)
         xml = self._xml(port_section=self._saved_port("true"))
-        with mock.patch.object(p, "ui_dump_xml", return_value=xml) as dump, \
-             mock.patch.object(p, "ui_tap", side_effect=AssertionError("no taps in check")), \
-             mock.patch.object(p, "run_cmd", side_effect=AssertionError("no adb input in check")):
+        with mock.patch.object(_infra_ui, "ui_dump_xml", return_value=xml) as dump, \
+             mock.patch.object(_infra_ui, "ui_tap", side_effect=AssertionError("no taps in check")), \
+             mock.patch.object(_infra_process, "run_cmd", side_effect=AssertionError("no adb input in check")):
             ok, detail = p.check_terminal_settings(ctx)
         self.assertTrue(ok, detail)
         dump.assert_called_once()
         # An open dialog / unsaved edit returns False so a rerun triggers the flow.
-        with mock.patch.object(p, "ui_dump_xml",
+        with mock.patch.object(_infra_ui, "ui_dump_xml",
                                return_value=self._xml(port_section=self._unsaved_edit())):
             ok, _detail = p.check_terminal_settings(ctx)
         self.assertFalse(ok)
@@ -504,12 +516,12 @@ class TestSettingsVerification(unittest.TestCase):
         p = self.pixner
         ctx = _guest_ctx(p, cur=10, gid=10)
         good = self.pixner.settings_state_from_xml(self._xml(port_section=self._saved_port("true")))
-        with mock.patch.object(p, "_open_terminal_settings") as opened, \
-             mock.patch.object(p, "_dismiss_dialogs"), \
-             mock.patch.object(p, "_set_memory", return_value="4.0 GB"), \
-             mock.patch.object(p, "_set_keep_awake", return_value="1 day"), \
-             mock.patch.object(p, "_ensure_port"), \
-             mock.patch.object(p, "_read_settings_state", return_value=good):
+        with mock.patch.object(_app_terminal_ui, "_open_terminal_settings") as opened, \
+             mock.patch.object(_app_terminal_ui, "_dismiss_dialogs"), \
+             mock.patch.object(_app_terminal_ui, "_set_memory", return_value="4.0 GB"), \
+             mock.patch.object(_app_terminal_ui, "_set_keep_awake", return_value="1 day"), \
+             mock.patch.object(_app_terminal_ui, "_ensure_port"), \
+             mock.patch.object(_app_terminal_ui, "_read_settings_state", return_value=good):
             outcome = p.run_terminal_settings(ctx)
         self.assertEqual(outcome[0], "done")
         self.assertGreaterEqual(opened.call_count, 2, "must navigate to page and verify")
@@ -741,7 +753,7 @@ class TestDoctorVerdict(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             state = Path(tmp) / "state"
             with mock.patch.dict(os.environ, {"PIXNER_STATE_DIR": str(state)}):
-                with mock.patch.object(p, "find_adb", side_effect=p.PixelError("no adb")):
+                with mock.patch.object(_infra_adb, "find_adb", side_effect=p.PixelError("no adb")):
                     with contextlib.redirect_stdout(io.StringIO()) as buf, \
                          contextlib.redirect_stderr(io.StringIO()):
                         rc = p.cmd_doctor(SimpleNamespace(out=None))

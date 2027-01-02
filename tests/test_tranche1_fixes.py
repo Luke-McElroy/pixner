@@ -31,6 +31,18 @@ from unittest import mock
 ROOT = Path(__file__).resolve().parents[1]
 SCRIPTS = ROOT / "scripts"
 
+if str(SCRIPTS) not in sys.path:
+    sys.path.insert(0, str(SCRIPTS))
+from pixner_app.application import deploy as _app_deploy
+from pixner_app.application import device as _app_device
+from pixner_app.application import setup as _app_setup
+from pixner_app.application import terminal_ui as _app_terminal_ui
+from pixner_app.infrastructure import adb as _infra_adb
+from pixner_app.infrastructure import process as _infra_process
+from pixner_app.infrastructure import ssh as _infra_ssh
+from pixner_app.infrastructure import state as _infra_state
+from pixner_app.infrastructure import ui as _infra_ui
+
 
 def _load(path: Path, name: str):
     spec = importlib.util.spec_from_file_location(name, path)
@@ -183,7 +195,7 @@ class TestPrivateArtifacts(unittest.TestCase):
             state = Path(tmp) / "state"
             out = Path(tmp) / "doctor.txt"
             with mock.patch.dict(os.environ, {"PIXNER_STATE_DIR": str(state)}):
-                with mock.patch.object(self.pixner, "find_adb", side_effect=self.pixner.PixelError("no adb")):
+                with mock.patch.object(_infra_adb, "find_adb", side_effect=self.pixner.PixelError("no adb")):
                     with self._under_umask_022():
                         with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
                             rc = self.pixner.cmd_doctor(SimpleNamespace(out=str(out)))

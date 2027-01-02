@@ -39,6 +39,11 @@ UI_SCREEN_PHASES = ("terminal-first-launch", "terminal-settings")
 PROFILES = ("guest", "owner")
 
 
+# Consent buttons worth tapping on first launch; nothing else is ever tapped.
+CONSENT_NEEDLES = ("Install", "Allow", "While using the app", "Only this time", "Accept", "Continue")
+FORBIDDEN_TAP_WORDS = ("cancel", "deny", "don't allow", "dont allow", "remove guest", "uninstall", "delete", "decline")
+
+
 CHARGE_KEYS = (("adaptive_charging_enabled", "0"), ("charge_optimization_mode", "1"))
 
 

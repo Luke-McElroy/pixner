@@ -31,6 +31,10 @@ _MEMORY_VALUE_RE = re.compile(r"^4(?:\.0+)?\s*GB$", re.I)
 _KEEP_AWAKE_RE = re.compile(r"^1\s*day$", re.I)
 
 
+def _ui_text(node):
+    return ((node.get("text") or "") + " " + (node.get("content-desc") or "")).strip()
+
+
 def _rid(elem):
     return (elem.attrib.get("resource-id") or "").strip()
 
