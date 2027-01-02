@@ -56,6 +56,16 @@ in [`docs/runbook.md`](docs/runbook.md). This file is the end-to-end checklist.
 manual phases remain the proven fallback and the reference for what each step
 does; use them when the orchestrator stops or when you want to drive by hand.
 
+The Python implementation lives in `scripts/pixner_app/`: `connect` (shared
+kernel), `domain` (pure parsers/policies/planners), `infrastructure`
+(process/state/adb/ssh/ui adapters), `application` (setup/diagnostics/deploy
+use-cases), `presentation` (CLI/TUI/helper CLIs) and `composition` (the single
+wiring point). Dependencies point inward only: domain → connect; application →
+connect + domain; infrastructure → connect; presentation → connect; composition
+wires everything. `scripts/pixner.py`, `pixner-tui.py`, `ui-tap.py` and
+`send-line.py` are thin shims over `composition`, and `pixner_common.py`
+re-exports `connect`.
+
 ```bash
 python3 scripts/pixner.py setup --profile guest     # recommended/default (proven)
 python3 scripts/pixner.py verify                    # end-to-end check

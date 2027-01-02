@@ -15,7 +15,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   its status block from a bounded `doctor` call, and falls back to a plain
   numbered text menu without a TTY or with `--text`. Device-free tests live in
   `tests/test_tui.py`.
-- Resumable orchestrator CLI `scripts/pixel-vps.py`:
+- Resumable orchestrator CLI `scripts/pixner.py`:
   `setup [--profile guest|owner] [--guest-id N] [--skip-ui] [--skip-docker]
   [--dry-run] [--non-interactive]`, `verify`, `doctor [--out]`,
   `deploy --dir --port [--name] [--container-port]`, `rollback --name`,
@@ -23,7 +23,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   (`preflight` → `profile-resolve` → `terminal-enable` →
   `terminal-first-launch` → `terminal-settings` → `ssh-key` → `vm-bootstrap` →
   `docker` → `charge-limit` → `persistence` → `verify`), keeps JSON state at
-  `~/.local/state/pixel-vps/state.json`, and exits `0` done / `1` failure /
+  `~/.local/state/pixner/state.json`, and exits `0` done / `1` failure /
   `2` manual action needed with numbered OWNER ACTION steps (rerun the same
   command to resume).
 - UI helper `scripts/ui-tap.py`: uiautomator dump/find/tap by XML text,
@@ -34,7 +34,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   account): **implemented, hardware validation pending** — it has not yet had a
   fresh-device replication run. Guest mode remains the proven default
   (replicated twice on real hardware plus the real API run).
-- Device-free test suite under `tests/` (23 unittest cases): UI hierarchy
+- Device-free test suite under `tests/` (187 unittest cases): UI hierarchy
   lookup tests against a synthetic uiautomator dump fixture, plus static repo
   checks (script syntax, private-key/serial-shaped secret scan, README
   relative-link check).
@@ -123,7 +123,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   the local static test suite; no secrets, serials or device identifiers are
   committed (placeholders only).
 - Orchestrator state, logs and doctor bundles live outside the repo
-  (`~/.local/state/pixel-vps/`) and are redacted: no serials, private keys or
+  (`~/.local/state/pixner/`) and are redacted: no serials, private keys or
   token values are stored or printed.
 
 ## [0.1.0] - 2026-12-27

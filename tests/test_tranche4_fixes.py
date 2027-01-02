@@ -69,11 +69,13 @@ from pixner_app.application import deploy as _app_deploy
 from pixner_app.application import device as _app_device
 from pixner_app.application import setup as _app_setup
 from pixner_app.application import terminal_ui as _app_terminal_ui
+import pixner_app.composition as _composition
 from pixner_app.infrastructure import adb as _infra_adb
 from pixner_app.infrastructure import process as _infra_process
 from pixner_app.infrastructure import ssh as _infra_ssh
 from pixner_app.infrastructure import state as _infra_state
 from pixner_app.infrastructure import ui as _infra_ui
+from pixner_app.presentation import helper_clis as _helper_clis
 
 
 def _load(path: Path, name: str):
@@ -504,7 +506,7 @@ class TestDeployStaging(unittest.TestCase):
              mock.patch.object(_infra_ssh, "remote_long_run", side_effect=harness.remote_long_run), \
              mock.patch.object(_app_deploy, "_in_vm_http", return_value="200"), \
              mock.patch.object(_app_deploy, "_host_http", return_value="200"), \
-             mock.patch.object(p, "log", side_effect=lambda msg: logs.append(str(msg))), \
+             mock.patch.object(_composition, "log", side_effect=lambda msg: logs.append(str(msg))), \
              contextlib.redirect_stdout(out):
             rc = p._deploy_locked(args)
         return rc, out.getvalue(), logs, saved, harness
@@ -761,7 +763,7 @@ class TestRollback(unittest.TestCase):
              mock.patch.object(_app_deploy, "_in_vm_http", return_value=in_vm), \
              mock.patch.object(p.time, "sleep", lambda s: None), \
              mock.patch.object(p.time, "time", side_effect=fake_time), \
-             mock.patch.object(p, "log", side_effect=lambda msg: logs.append(str(msg))), \
+             mock.patch.object(_composition, "log", side_effect=lambda msg: logs.append(str(msg))), \
              contextlib.redirect_stdout(out):
             rc = p._rollback_locked(args)
         return rc, out.getvalue(), logs, saved, adb
@@ -908,7 +910,7 @@ class TestRemove(unittest.TestCase):
         logs = []
         with mock.patch.object(_app_deploy, "_app_preflight", return_value=("/tmp/key", dict(state), "guest", 10, adb)), \
              mock.patch.object(_infra_ssh, "ssh_exec", side_effect=fake_exec), \
-             mock.patch.object(p, "log", side_effect=lambda msg: logs.append(str(msg))), \
+             mock.patch.object(_composition, "log", side_effect=lambda msg: logs.append(str(msg))), \
              contextlib.redirect_stdout(out):
             rc = p._remove_locked(args)
         return rc, out.getvalue(), commands
@@ -1032,13 +1034,13 @@ class TestUiTapAmbiguity(unittest.TestCase):
         )
         sel = {"text": "OK", "contains": None, "resource_id": None, "content_desc": None}
         out, err = io.StringIO(), io.StringIO()
-        with mock.patch.object(self.ui_tap, "dump_ui", return_value=xml), \
+        with mock.patch.object(_helper_clis, "dump_ui", return_value=xml), \
              contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
             code = self.ui_tap.do_find("adb", None, sel, None)
         self.assertEqual(code, 2)
         self.assertIn("refusing to guess", err.getvalue())
         self.assertEqual(len(out.getvalue().strip().splitlines()), 2)
-        with mock.patch.object(self.ui_tap, "dump_ui", return_value=xml), \
+        with mock.patch.object(_helper_clis, "dump_ui", return_value=xml), \
              contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
             self.assertEqual(self.ui_tap.do_find("adb", None, sel, 1), 0)
 

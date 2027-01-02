@@ -15,7 +15,7 @@
 # Env overrides:
 #   SSH_KEY            private key for droid@127.0.0.1   (default: first of
 #                      ~/.ssh/id_ed25519_pixner, ~/.ssh/id_ed25519_pixel6,
-#                      ~/.ssh/id_ed25519_pixel, ~/.ssh/id_ed25519_pixner)
+#                      ~/.ssh/id_ed25519_pixel)
 #   SSH_PORT           host-side forwarded port          (default: 8022)
 #   GUEST_ID           guest user id if already known    (default: auto-detect)
 #                      — when set it is validated: must exist and be a GUEST-type user
@@ -32,7 +32,7 @@ TERMINAL_PKG="com.android.virtualization.terminal"
 SSH_PORT="${SSH_PORT:-8022}"
 if [[ -z "${SSH_KEY:-}" ]]; then
   # Resolution order: ~/.ssh/id_ed25519_pixner > id_ed25519_pixel6 >
-  # id_ed25519_pixel > id_ed25519_pixner (default path; may not exist yet).
+  # id_ed25519_pixel; default path ~/.ssh/id_ed25519_pixner (may not exist yet).
   for candidate in id_ed25519_pixner id_ed25519_pixel6 id_ed25519_pixel; do
     if [[ -f "${HOME}/.ssh/${candidate}" ]]; then
       SSH_KEY="${HOME}/.ssh/${candidate}"

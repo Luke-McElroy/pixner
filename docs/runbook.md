@@ -856,11 +856,13 @@ calibration-charge caveat above is unchanged.
 |---|---|---|
 | `scripts/pixner.py` | host | resumable orchestrator: `setup` (Phases 0–8, 11 phases incl. `persistence`), `verify`, `doctor [--out] [--fast]`, `deploy --dir --port [--name] [--container-port]`, `rollback --name`, `remove --name`, `status`; state in `~/.local/state/pixner/state.json`; exit 0/1/2 |
 | `scripts/pixner_common.py` | host | shared constants/helpers imported by `pixner.py`, `ui-tap.py`, `pixner-tui.py`: state-dir resolution (`PIXNER_*` + `PIXEL_VPS_*` aliases, one-time migration fallback), adb lookup, offline flag, serial-token redaction |
+| `scripts/pixner-tui.py` | host | menu-driven curses/text TUI over `scripts/pixner.py` actions (Setup, Verify, Doctor, Deploy, Status, Charge limit, Host check); `--text` plain menu; never talks to the phone itself |
 | `scripts/ui-tap.py` | host | uiautomator XML dump / find / tap by text, content-desc or resource-id; ambiguous match = failure; saves failure dumps under `<state dir>/ui-failures/` |
 | `scripts/find-adb.sh` | host | print adb path (`$ADB` → `PATH` → SDK → Downloads); exit 1 with install hint if missing |
 | `scripts/host-check.sh` | host | read-only preflight (6 checks): adb, single authorized device, `pm list users`, Terminal package present, current user `0` (FAIL for setup if not owner), `dumpsys battery`; PASS/FAIL summary; never prints serials |
 | `scripts/setup-guest.sh` | host | create/reuse persistent Guest profile, enable Terminal for it, verify, print `GUEST_ID=<n>` last; refuses an ephemeral guest, stops on ambiguous/multiple guests, failed `pm enable` is fatal |
 | `scripts/send-line.py` | host | type one command line into Terminal via `adb shell input`; keyboard-state fail-closed; `--focus` taps a screen-size-scaled point only when the keyboard is down; `--stdin` supported |
+| `scripts/guest-common.sh` | host (sourced) | shared bash guest-discovery helpers sourced by `setup-guest.sh` and `set-charge-limit.sh` (`UserInfo{...}` lookup; never executed on its own) |
 | `scripts/set-charge-limit.sh` | host | native 80% limit on user 0 **and** the Guest profile (or one explicit `--user`), per-user key order enforced, read-back + battery print |
 | `scripts/verify.sh` | host | end-to-end verification: adds Terminal version, key-only `sshd -T` assertions, VM RAM ≥ 3000 MB, SSH retries, `PIXNER_OFFLINE=1`; PASS/FAIL summary; non-zero exit on failure; serials redacted |
 | `scripts/vm-bootstrap.sh` | VM (droid) | apt tmux + openssh-server, optional pubkey file, Port 8022 drop-in, key-only hardening + `sshd -T` assertions, append-dedupe `authorized_keys`, restart ssh (fatal on failure, no direct-sshd fallback), `ss -tln` |
@@ -871,6 +873,15 @@ All shell scripts use `#!/usr/bin/env bash`, `set -euo pipefail`, and comments
 explaining the non-obvious choices (charge-limit key order, iptables-legacy,
 Port 8022, the tap/paste trap). `send-line.py` uses only the Python 3 standard
 library.
+
+All host Python entry points are thin shims over `scripts/pixner_app/`:
+`connect` (shared kernel), `domain` (pure parsers/policies/planners),
+`infrastructure` (process/state/adb/ssh/ui adapters), `application`
+(setup/diagnostics/deploy use-cases), `presentation` (CLI/TUI/helper CLIs) and
+`composition` (the single wiring point). Dependencies point inward only:
+domain → connect; application → connect + domain; infrastructure → connect;
+presentation → connect; composition wires everything. `scripts/pixner_common.py`
+re-exports `connect`.
 
 ---
 

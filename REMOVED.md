@@ -76,3 +76,45 @@ and `allow_reset` remains kept-risky (unchanged).
 | `pixner.py` `CONSENT_NEEDLES`, `FORBIDDEN_TAP_WORDS` | Consent tap allow-list / forbidden tap words | Moved | `pixner_app.domain.policy`; re-exported by `pixner.py` | Phase B |
 | `scripts/pixner.py` argparse (`build_parser`, `main`) | Presentation | Kept in place (Lane C) | Still in `pixner.py`; parser `func=` wired to `pixner.py` wrapper functions so `args.func is p.cmd_*` holds | Phase B |
 | Ports `AdbPort`, `StateStore`, `ProcessPort`, `SshPort`, `UiPort`, `TerminalInputPort` | Protocols for the objects actually passed across layer boundaries | Added (not removed) | `pixner_app.connect`; implemented structurally by the infrastructure modules injected via the ports bundle (`Clock` omitted: modules use stdlib `time`, which tests patch directly) | Phase B |
+
+## Phase C — presentation + composition + thin shims + final sweep
+
+No domain/application/infrastructure logic was deleted in Phase C; those
+modules were untouched except for the imports needed by the new layer rules.
+The user-facing scripts became thin executable shims over
+`pixner_app.composition`, and the former `pixner.py` / `pixner-tui.py` /
+`ui-tap.py` / `send-line.py` bodies moved into the presentation layer.
+
+| Item | Was for | Removed | Replacement | Phase |
+|---|---|---|---|---|
+| `pixner.py` `build_parser` / `main` (argparse + exit mapping) | Presentation CLI | Moved | `pixner_app.presentation.cli` (`build_parser(commands, default_download_wait)`, `main(...)`); handlers injected by composition; `pixner.py` shim delegates via `composition.main` (same prog/help/exit codes) | Phase C |
+| `pixner-tui.py` body (curses + text TUI, `build_command`, `dashboard_lines`, `quick_doctor`, `run_text`, `Tui`, `run_curses`, CLI `main`) | Terminal UI | Moved | `pixner_app.presentation.tui`; `pixner-tui.py` shim re-exports lazily through `composition.tui_module` and runs `composition.tui_main` | Phase C |
+| `ui-tap.py` CLI + remaining helpers (`find_adb`/`run_adb`/`state_dir`/`save_failure`/`dump_path`/`dump_ui`/`tap_xy`/`do_find`/`do_tap`/`build_parser`/`main`) | UI helper CLI | Moved | `pixner_app.presentation.helper_clis` (ui-tap section); node selection stays in `domain.ui_xml` and is injected via `configure_ui_handlers()` from composition; `ui-tap.py` shim exposes `composition.ui_tap_api` | Phase C |
+| `send-line.py` CLI + helpers (`adb_shell`, `validate_line`, `screen_size`, `keyboard_shown`, `focus_terminal`, `send_line`, `main`) | Terminal line-typing CLI | Moved | `pixner_app.presentation.helper_clis` (send-line section); `send-line.py` shim exposes `composition.send_line_api` | Phase C |
+| `pixner.py` composition body (ports bundle, `Ctx` subclass, wrappers, `_Log`/hooks) | Composition root + compat namespace | Moved | `pixner_app.composition` — the single wiring point; `pixner.py` is a ~32-line shim resolving missing attributes lazily from composition | Phase C |
+| `composition._in_vm_http` | Phase B port-injecting shim wrapper | Yes (deleted) | `pixner_app.application.deploy._in_vm_http(key, port, ssh)` (canonical); zero `p.`/`self.pixner.`/`composition.` references remain (grep empty) | Phase C |
+| `composition._app_has_compose` | Phase B port-injecting shim wrapper | Yes (deleted) | `pixner_app.application.deploy._app_has_compose(key, name, ssh)`; zero attr references remain | Phase C |
+| `composition._deploy_guest_id` | Phase B port-injecting shim wrapper | Yes (deleted) | `pixner_app.application.deploy._deploy_guest_id(adb, state=None, deps=None)`; zero attr references remain | Phase C |
+| `composition._app_preflight` | Phase B port-injecting shim wrapper | Yes (deleted) | `pixner_app.application.deploy._app_preflight(args, name, verb, rerun, deps)`; zero attr references remain | Phase C |
+| `composition._deploy_cleanup_staging` | Phase B port-injecting shim wrapper | Yes (deleted) | `pixner_app.application.deploy._deploy_cleanup_staging(key, staging, deps)`; zero attr references remain | Phase C |
+| `composition._cmd_app_simple` | Phase B port-injecting shim wrapper | Yes (deleted) | `pixner_app.application.deploy._cmd_app_simple(args, verb, fn, detail, deps)`; zero attr references remain | Phase C |
+| `composition.dry_run_setup` | Phase B port-injecting shim wrapper | Yes (deleted) | `pixner_app.application.setup.dry_run_setup(args, deps)` (called via `cmd_setup`); zero attr references remain | Phase C |
+| `composition` unused module aliases `_app_deploy_mod`, `_app_diag_mod`, `_app_setup_mod`, `_app_terminal_ui_mod` and imports only used by the deleted wrappers | Leftover Phase B import aliases | Yes (deleted) | Direct imports of the functions still used (`cmd_setup`, `vm_ram_ok`, etc.); grep for the four aliases is empty | Phase C |
+
+### Phase C kept (deliberate)
+
+| Item | Why kept |
+|---|---|
+| `AGENTS.md` ↔ `docs/runbook.md` duplicated procedures (phases, charge-limit order, reboot hint, exit codes) | Deliberate operational duplication: `AGENTS.md` is the self-contained end-to-end checklist an agent follows on the phone; `docs/runbook.md` is the fuller human reference with rationale, output samples and troubleshooting. Consolidating one into the other would make the agent checklist incomplete or bury safety-critical ground rules; existing static tests pin the reboot hint/phase/flag wording in both. |
+| `docs/assets/banner.png` | **PENDING** — untracked local file, left in place untouched; owner decision whether to upload it as the GitHub social preview. |
+| `ssh_exec(..., allow_reset=None)` / `ssh_probe(..., allow_reset=None)` | Kept-risky (unchanged from Phase A/B): `cmd_doctor` passes `allow_reset=False`, `ssh_probe` forwards it, and test doubles mirror the keyword; no zero-caller proof. |
+| `scripts/pixner_common.py` | Kept as a compatibility shim over `pixner_app.connect` (tests load it directly; external callers may import it). |
+| `connect` Protocols (`ProcessPort`, `AdbPort`, `StateStore`, `SshPort`, `UiPort`, `TerminalInputPort`) | Declared port contracts actually implemented/injected across layers; not imported at runtime by application modules (duck-typed ports bundle), so zero direct code references is intentional. `Clock` deliberately omitted (stdlib `time` is used and patched directly). |
+| `pixner.py` / `pixner-tui.py` / `ui-tap.py` / `send-line.py` shims larger than a one-liner | Each is ~20-35 lines: stdlib `sys`/`pathlib` path bootstrap + `import pixner_app.composition` + PEP 562 `__getattr__` delegating to composition's compatibility namespace (required so tests/callers using the historical module namespace keep working without a 150-line re-export list). |
+| `pixner_app/presentation/tui.py` kept `if __name__ == "__main__"` tail | Verbatim move; harmless when imported (only executes if the module itself is run as a script). |
+
+### Phase C stale-doc / test notes
+
+- `tests/test_architecture.py` added (11 tests): AST-based layer-rule and shim-import checks, plus self-tests proving the checker rejects forbidden imports. Test total is now 187 (176 existing + 11 new).
+- Test edits are patch-target/import retargets only: `ui-tap` patch targets moved to `presentation.helper_clis` (`run_adb`, `dump_ui`), `pixner-tui` `quick_doctor` patch target moved to `presentation.tui`, `pixner` `log` replacement target moved to `composition.log`; all assertions/strings/fakes unchanged.
+- Docs fixed: `CHANGELOG.md` (`scripts/pixel-vps.py` → `scripts/pixner.py`, `~/.local/state/pixel-vps` → `pixner`, test count 23 → 187), `docs/runbook.md` §13 rows for `pixner-tui.py` and `guest-common.sh` + `pixner_app` layout note, `scripts/verify.sh` duplicated `id_ed25519_pixner` comment typo (comment only), `AGENTS.md` fast-path `pixner_app` layer paragraph. No consolidation of AGENTS/runbook.

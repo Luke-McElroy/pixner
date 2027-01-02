@@ -42,6 +42,7 @@ from pixner_app.infrastructure import process as _infra_process
 from pixner_app.infrastructure import ssh as _infra_ssh
 from pixner_app.infrastructure import state as _infra_state
 from pixner_app.infrastructure import ui as _infra_ui
+from pixner_app.presentation import helper_clis as _helper_clis
 
 
 def _load(path: Path, name: str):
@@ -247,7 +248,7 @@ class TestPrivateArtifacts(unittest.TestCase):
             calls.append(list(args))
             return fake_run(adb, args, timeout)
 
-        with mock.patch.object(self.ui_tap, "run_adb", side_effect=recording):
+        with mock.patch.object(_helper_clis, "run_adb", side_effect=recording):
             self.assertEqual(self.ui_tap.dump_ui("adb"), "<hierarchy/>")
         dump_calls = [c for c in calls if c[:2] == ["shell", "uiautomator"]]
         self.assertTrue(dump_calls)
@@ -268,7 +269,7 @@ class TestPrivateArtifacts(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             state = Path(tmp) / "state"
             with mock.patch.dict(os.environ, {"PIXNER_STATE_DIR": str(state)}):
-                with mock.patch.object(self.ui_tap, "run_adb", side_effect=failing):
+                with mock.patch.object(_helper_clis, "run_adb", side_effect=failing):
                     with self.assertRaises(self.ui_tap.UiTapError):
                         self.ui_tap.dump_ui("adb")
             self.assertIn(["shell", "rm", "-f", path], calls)

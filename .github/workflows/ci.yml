@@ -59,6 +59,11 @@ jobs:
         run: |
           shopt -s nullglob
           files=(scripts/*.py)
+          # Include the whole pixner_app package recursively (domain,
+          # application, infrastructure, presentation, connect, composition).
+          while IFS= read -r file; do
+            files+=("${file}")
+          done < <(find scripts/pixner_app -type f -name '*.py' | sort)
           if [ ${#files[@]} -eq 0 ]; then
             echo "No Python scripts found; skipping."
             exit 0

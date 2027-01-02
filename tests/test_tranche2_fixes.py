@@ -37,6 +37,7 @@ from pixner_app.infrastructure import process as _infra_process
 from pixner_app.infrastructure import ssh as _infra_ssh
 from pixner_app.infrastructure import state as _infra_state
 from pixner_app.infrastructure import ui as _infra_ui
+from pixner_app.presentation import tui as _pres_tui
 
 
 def _load(path: Path, name: str):
@@ -698,7 +699,7 @@ class TestTuiGlossesAndRefresh(unittest.TestCase):
             "battery_level": "80", "battery_policy": "2", "containers": "none running",
         }
         outputs = []
-        with mock.patch.object(self.tui, "quick_doctor", return_value=info) as doctor, \
+        with mock.patch.object(_pres_tui, "quick_doctor", return_value=info) as doctor, \
              mock.patch.object(self.tui.subprocess, "call", return_value=0), \
              mock.patch("builtins.input", side_effect=["6", "q"]), \
              contextlib.redirect_stdout(io.StringIO()) as buf:
